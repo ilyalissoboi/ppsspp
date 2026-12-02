@@ -143,10 +143,12 @@ bool ScrollView::Key(const KeyInput &input) {
 		break;
 	}
 
-	if ((input.flags & KeyInputFlags::DOWN) && mouseHover_) {
+	// Ctrl+wheel (Cmd on Apple platforms) is left for the children to zoom with (see GameBrowser::Key).
+	if ((input.flags & KeyInputFlags::DOWN) && mouseHover_ && !(input.flags & KEY_MOD_SHORTCUT)) {
 		if ((input.keyCode == NKCODE_EXT_MOUSEWHEEL_UP || input.keyCode == NKCODE_EXT_MOUSEWHEEL_DOWN) &&
 			(input.flags & KeyInputFlags::HAS_WHEEL_DELTA)) {
-			scrollSpeed = (float)((s32)input.flags >> 16) * 1.25f;  // Fudge factor. TODO: Should be moved to the backends.
+			constexpr float pixelsPerNotch = 150.0f;
+			scrollSpeed = input.Delta() * (pixelsPerNotch / WHEEL_DELTA_PER_NOTCH);
 		}
 
 		switch (input.keyCode) {
@@ -165,6 +167,8 @@ bool ScrollView::Key(const KeyInput &input) {
 
 const float friction = 0.92f;
 const float stop_threshold = 0.1f;
+// Scroll speed (per frame) above which a press only stops the list.
+const float flingStopMinSpeed = 1.0f;
 
 bool ScrollView::Touch(const TouchInput &input) {
 	if (input.flags & TouchInputFlags::MOUSE) {
@@ -178,7 +182,11 @@ bool ScrollView::Touch(const TouchInput &input) {
 		return ViewGroup::Touch(input);
 	}
 
+	bool stopsFling = false;
 	if ((input.flags & TouchInputFlags::DOWN) && scrollTouchId_ == -1 && bounds_.Contains(input.x, input.y)) {
+		// A press that stops a moving list only stops it, as in Android's lists, so it's kept from the children.
+		// The second check skips a list that is pushing against its end, which doesn't visibly move.
+		stopsFling = fabsf(inertia_) > flingStopMinSpeed && ClampedScrollPos(scrollPos_ - inertia_) != scrollPos_;
 		if (orientation_ == ORIENT_VERTICAL) {
 			Bob bob = ComputeBob();
 			float internalY = input.y - bounds_.y;
@@ -205,7 +213,7 @@ bool ScrollView::Touch(const TouchInput &input) {
 	}
 
 	// We modify the input2 we send to children, so we can cancel drags if we start scrolling, and stuff like that.
-	TouchInput input2;
+	TouchInput input2 = input;
 	if (CanScroll()) {
 		if (draggingBob_) {
 			// Cancel any drags/holds on the children instantly to avoid accidental click-throughs.
@@ -239,6 +247,9 @@ bool ScrollView::Touch(const TouchInput &input) {
 		scrollToTarget_ = false;
 	}
 
+	if (stopsFling) {
+		return true;
+	}
 	if (!(input.flags & TouchInputFlags::DOWN) || bounds_.Contains(input.x, input.y)) {
 		return ViewGroup::Touch(input2);
 	} else {
@@ -342,6 +353,20 @@ void ScrollView::Draw(UIContext &dc) {
 	// drawn on top of the shadow. TODO: Give them an idea about the scroll position so they can fade in?
 	for (size_t i = 1; i < views_.size(); ++i) {
 		views_[i]->Draw(dc);
+	}
+
+	if (cornerMask_ && orientation_ == ORIENT_VERTICAL) {
+		const Drawable &popupBg = dc.GetTheme().popupStyle.background;
+		const float radius = dc.GetTheme().choiceRoundRadius;
+		if (radius > 0.0f) {
+			const Bounds &childBounds = views_[0]->GetBounds();
+			const float maskTop = std::max(bounds_.y, childBounds.y);
+			const float maskBottom = std::min(bounds_.y2(), childBounds.y2());
+			if (maskBottom > maskTop) {
+				const Bounds maskBounds(bounds_.x, maskTop, bounds_.w, maskBottom - maskTop);
+				dc.DrawRoundRectMask(popupBg, maskBounds, radius, RoundCorners::All);
+			}
+		}
 	}
 
 	dc.PopScissor();
@@ -663,7 +688,14 @@ void ListView::CreateAllItems() {
 			OnItemCallback(i, e);
 		});
 	}
-	linLayout_->ApplyRoundCorners();
+	linLayout_->SetRoundCorners(HasCornerMask() ? RoundCorners::None : RoundCorners::All);
+}
+
+void ListView::SetCornerMask(bool cornerMask) {
+	ScrollView::SetCornerMask(cornerMask);
+	if (linLayout_) {
+		linLayout_->SetRoundCorners(HasCornerMask() ? RoundCorners::None : RoundCorners::All);
+	}
 }
 
 void ListView::Measure(const UIContext &dc, MeasureSpec horiz, MeasureSpec vert) {

@@ -536,9 +536,9 @@
       <Filter>HLE\Libraries</Filter>
     </ClCompile>
     <ClCompile Include="HLE\AdhocTransportRelay.cpp">
-    <ClCompile Include="HLE\AdhocTransportNetSim.cpp">
       <Filter>HLE\Libraries</Filter>
     </ClCompile>
+    <ClCompile Include="HLE\AdhocTransportNetSim.cpp">
       <Filter>HLE\Libraries</Filter>
     </ClCompile>
     <ClCompile Include="HLE\sceNetAdhoc.cpp">
@@ -689,6 +689,9 @@
       <Filter>Core</Filter>
     </ClCompile>
     <ClCompile Include="HLE\KUBridge.cpp">
+      <Filter>HLE\Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="HLE\SystemCtrl.cpp">
       <Filter>HLE\Libraries</Filter>
     </ClCompile>
     <ClCompile Include="HLE\sceSysreg.cpp">
@@ -1322,6 +1325,9 @@
       <Filter>Util</Filter>
     </ClCompile>
     <ClCompile Include="Util\MemStick.cpp">
+      <Filter>Util</Filter>
+    </ClCompile>
+    <ClCompile Include="Util\StorageTest.cpp">
       <Filter>Util</Filter>
     </ClCompile>
     <ClCompile Include="HW\Atrac3Standalone.cpp">
@@ -2064,6 +2070,9 @@
     <ClInclude Include="HLE\KUBridge.h">
       <Filter>HLE\Libraries</Filter>
     </ClInclude>
+    <ClInclude Include="HLE\SystemCtrl.h">
+      <Filter>HLE\Libraries</Filter>
+    </ClInclude>
     <ClInclude Include="HLE\sceSysreg.h">
       <Filter>HLE\Libraries</Filter>
     </ClInclude>
@@ -2314,6 +2323,9 @@
       <Filter>Util</Filter>
     </ClInclude>
     <ClInclude Include="Util\MemStick.h">
+      <Filter>Util</Filter>
+    </ClInclude>
+    <ClInclude Include="Util\StorageTest.h">
       <Filter>Util</Filter>
     </ClInclude>
     <ClInclude Include="HW\Atrac3Standalone.h">

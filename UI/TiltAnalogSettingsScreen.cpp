@@ -46,7 +46,9 @@ void TiltAnalogSettingsScreen::CreateCalibrationView(UI::ViewGroup *parent, UI::
 		switch (g_Config.iTiltInputType) {
 		case TILT_DPAD:
 		{
-			parent->Add(new PSPDpad(ImageID("I_DIR_LINE"), "D-pad", ImageID("I_DIR_LINE"), ImageID("I_ARROW"), 1.5f, 1.3f, new AnchorLayoutParams(NONE, NONE, NONE, NONE, Centering::Both)));
+			AnchorLayout *rightSide = new AnchorLayout(layoutParams);
+			parent->Add(rightSide);
+			rightSide->Add(new PSPDpad(ImageID("I_DIR_LINE"), "D-pad", ImageID("I_DIR_LINE"), ImageID("I_ARROW"), 1.5f, 1.3f, new AnchorLayoutParams(NONE, NONE, NONE, NONE, Centering::Both)));
 			break;
 		}
 		case TILT_ACTION_BUTTON:
@@ -76,6 +78,10 @@ void TiltAnalogSettingsScreen::CreateCalibrationView(UI::ViewGroup *parent, UI::
 			rightSide->Add(rTrigger);
 			break;
 		}
+		default:
+			// Nothing to show, and nothing to take the params.
+			delete layoutParams;
+			break;
 		}
 	}
 }
@@ -90,7 +96,7 @@ void TiltAnalogSettingsScreen::CreateContentViews(UI::ViewGroup *parent) {
 	CreateCalibrationView(parent, new LinearLayoutParams(300.0f, 300.0f, 1.0f, Gravity::G_CENTER));
 }
 
-void TiltAnalogSettingsScreen::CreateSettingsViews(UI::ViewGroup *settings) {
+void TiltAnalogSettingsScreen::CreateSettingsViews(UI::ViewGroup *settings, bool inPopup) {
 	using namespace UI;
 	auto co = GetI18NCategory(I18NCat::CONTROLS);
 
@@ -124,9 +130,8 @@ void TiltAnalogSettingsScreen::CreateSettingsViews(UI::ViewGroup *settings) {
 	Choice *calibrate = new Choice(co->T("Calibrate"));
 	calibrate->OnClick.Handle(this, &TiltAnalogSettingsScreen::OnCalibrate);
 	calibrate->SetEnabledPtr(&g_Config.bTiltInputEnabled);
+	calibrate->SetHintText(co->T("To Calibrate", "Hold device at your preferred angle and press Calibrate."));
 	calibrationSettings->Add(calibrate);
-	SettingHint *calibrationInfo = new SettingHint(co->T("To Calibrate", "Hold device at your preferred angle and press Calibrate."), calibrate);
-	calibrationSettings->Add(calibrationInfo);
 
 	ChoiceGroup *sensitivitySettings = groups->Add(new ChoiceGroup(co->T("Sensitivity")));
 	if (TiltTypeIsAnalog(g_Config.iTiltInputType)) {

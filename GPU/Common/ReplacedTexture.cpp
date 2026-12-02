@@ -16,6 +16,7 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include <algorithm>
+#include <new>
 
 #include "ppsspp_config.h"
 
@@ -312,7 +313,20 @@ void ReplacedTexture::Prepare(VFSBackend *vfs) {
 			fmt = Draw::DataFormat::R8G8B8A8_UNORM;
 		}
 
-		result = LoadLevelData(fileRef, desc_.filenames[i], i, &pixelFormat);
+		const size_t levelsBefore = levels_.size();
+		try {
+			result = LoadLevelData(fileRef, desc_.filenames[i], i, &pixelFormat);
+		} catch (const std::bad_alloc &) {
+			// A level can need hundreds of MB, which a 32-bit process often can't get. Drop what
+			// this file added (a DDS or KTX2 adds several levels) and keep the levels from before,
+			// or fall back to the original texture.
+			ERROR_LOG(Log::TexReplacement, "Out of memory loading texture replacement %s", desc_.filenames[i].c_str());
+			levels_.resize(levelsBefore);
+			if (data_.size() > (size_t)i) {
+				data_.resize(i);
+			}
+			result = LoadLevelResult::LOAD_ERROR;
+		}
 		// A level that got loaded owns the reference. Otherwise (error, or nothing to load) it's ours to free.
 		bool kept = false;
 		for (const ReplacedTextureLevel &level : levels_) {
@@ -385,6 +399,21 @@ ReplacedTexture::LoadLevelResult ReplacedTexture::LoadLevelData(VFSFileReference
 	ReplacedTextureLevel level;
 	size_t fileSize;
 	VFSOpenFile *openFile = vfs_->OpenFileForRead(fileRef, &fileSize);
+	// Prepare catches std::bad_alloc from the big allocations below. Close the file if that
+	// unwinds through here.
+	struct FileCloser {
+		VFSBackend *vfs;
+		VFSOpenFile *file;
+		~FileCloser() {
+			if (file) {
+				vfs->CloseFile(file);
+			}
+		}
+	} fileCloser{ vfs_, openFile };
+	auto closeFile = [&]() {
+		vfs_->CloseFile(openFile);
+		fileCloser.file = nullptr;
+	};
 	if (!openFile) {
 		// File missing, no more levels. This is alright.
 		return LoadLevelResult::DONE;
@@ -395,7 +424,7 @@ ReplacedTexture::LoadLevelResult ReplacedTexture::LoadLevelData(VFSFileReference
 
 	if (desc_.indexed && imageType != ReplacedImageType::PNG && imageType != ReplacedImageType::KTX2) {
 		ERROR_LOG(Log::TexReplacement, "Indexed replacement %s must be a palette or grayscale PNG, or an R8 KTX2", filename.c_str());
-		vfs_->CloseFile(openFile);
+		closeFile();
 		return LoadLevelResult::LOAD_ERROR;
 	}
 
@@ -406,7 +435,7 @@ ReplacedTexture::LoadLevelResult ReplacedTexture::LoadLevelData(VFSFileReference
 		firstImageType_ = imageType;
 	} else if (imageType != firstImageType_) {
 		WARN_LOG(Log::TexReplacement, "Replacement mipmap %d uses image format %d, but mip 0 uses %d. Stopping.", mipLevel, (int)imageType, (int)firstImageType_);
-		vfs_->CloseFile(openFile);
+		closeFile();
 		return LoadLevelResult::DONE;
 	}
 
@@ -553,6 +582,12 @@ ReplacedTexture::LoadLevelResult ReplacedTexture::LoadLevelData(VFSFileReference
 		ERROR_LOG(Log::TexReplacement, "Could not load texture replacement info: %s - unsupported format %s", filename.c_str(), magic.c_str());
 	}
 
+	// The sizes come straight from the file headers, and everything below sizes buffers from them.
+	if (good && (level.w <= 0 || level.h <= 0 || level.w > 8192 || level.h > 8192)) {
+		ERROR_LOG(Log::TexReplacement, "Replacement texture %s has a bad size: %dx%d", filename.c_str(), level.w, level.h);
+		good = false;
+	}
+
 	// TODO: We no longer really need to have a split in this function, the upper and lower parts can be merged now.
 
 	if (good && mipLevel != 0) {
@@ -566,7 +601,7 @@ ReplacedTexture::LoadLevelResult ReplacedTexture::LoadLevelData(VFSFileReference
 	}
 
 	if (!good) {
-		vfs_->CloseFile(openFile);
+		closeFile();
 		return LoadLevelResult::LOAD_ERROR;
 	}
 
@@ -578,7 +613,7 @@ ReplacedTexture::LoadLevelResult ReplacedTexture::LoadLevelData(VFSFileReference
 		std::vector<uint8_t> buffer;
 		buffer.resize(fileSize);
 		buffer.resize(vfs_->Read(openFile, &buffer[0], buffer.size()));
-		vfs_->CloseFile(openFile);
+		closeFile();
 
 		KTXHeader header{};
 		std::string reason;
@@ -649,7 +684,7 @@ ReplacedTexture::LoadLevelResult ReplacedTexture::LoadLevelData(VFSFileReference
 		std::vector<uint8_t> buffer;
 		buffer.resize(fileSize);
 		buffer.resize(vfs_->Read(openFile, &buffer[0], buffer.size()));
-		vfs_->CloseFile(openFile);
+		closeFile();
 
 		basist::ktx2_transcoder transcoder;
 		if (!transcoder.init(buffer.data(), (int)buffer.size())) {
@@ -723,19 +758,22 @@ ReplacedTexture::LoadLevelResult ReplacedTexture::LoadLevelData(VFSFileReference
 			bool result = transcoder.get_image_level_info(levelInfo, i, 0, 0);
 			_dbg_assert_(result);
 
-			size_t dataSizeBytes = levelInfo.m_total_blocks * blockSize;
+			size_t dataSizeBytes = (size_t)levelInfo.m_total_blocks * blockSize;
 			size_t outputSize = levelInfo.m_total_blocks;
 			size_t outputPitch = levelInfo.m_num_blocks_x;
 			// Support transcoded-to-RGBA8888 images too.
 			if (!bc) {
-				dataSizeBytes = levelInfo.m_orig_width * levelInfo.m_orig_height * 4;
-				outputSize = levelInfo.m_orig_width * levelInfo.m_orig_height;
+				dataSizeBytes = (size_t)levelInfo.m_orig_width * levelInfo.m_orig_height * 4;
+				outputSize = (size_t)levelInfo.m_orig_width * levelInfo.m_orig_height;
 				outputPitch = levelInfo.m_orig_width;
 			}
 			out.resize(dataSizeBytes);
 
 			transcodeState.clear();
-			transcoder.transcode_image_level(i, 0, 0, &out[0], (uint32_t)outputSize, transcoderFormat, 0, (uint32_t)outputPitch, level.h, -1, -1, &transcodeState);
+			if (!result || dataSizeBytes == 0 || !transcoder.transcode_image_level(i, 0, 0, &out[0], (uint32_t)outputSize, transcoderFormat, 0, (uint32_t)outputPitch, levelInfo.m_orig_height, -1, -1, &transcodeState)) {
+				WARN_LOG(Log::TexReplacement, "KTX2: Failed to transcode level %d of %s", i, filename.c_str());
+				std::fill(out.begin(), out.end(), 0);
+			}
 			level.w = levelInfo.m_orig_width;
 			level.h = levelInfo.m_orig_height;
 			if (i != 0)
@@ -792,7 +830,7 @@ ReplacedTexture::LoadLevelResult ReplacedTexture::LoadLevelData(VFSFileReference
 			level.w = std::max(level.w / 2, 1);
 			level.h = std::max(level.h / 2, 1);
 		}
-		vfs_->CloseFile(openFile);
+		closeFile();
 
 		return LoadLevelResult::DONE;  // don't read more levels
 
@@ -801,16 +839,16 @@ ReplacedTexture::LoadLevelResult ReplacedTexture::LoadLevelData(VFSFileReference
 		auto zim = std::make_unique<uint8_t[]>(fileSize);
 		if (!zim) {
 			ERROR_LOG(Log::TexReplacement, "Failed to allocate memory for texture replacement");
-			vfs_->CloseFile(openFile);
+			closeFile();
 			return LoadLevelResult::LOAD_ERROR;
 		}
 
 		if (vfs_->Read(openFile, &zim[0], fileSize) != fileSize) {
 			ERROR_LOG(Log::TexReplacement, "Could not load texture replacement: %s - failed to read ZIM", filename.c_str());
-			vfs_->CloseFile(openFile);
+			closeFile();
 			return LoadLevelResult::LOAD_ERROR;
 		}
-		vfs_->CloseFile(openFile);
+		closeFile();
 
 		// LoadZIMPtr writes to these as arrays (one entry per mip level, up to
 		// ZIM_MAX_MIP_LEVELS) whenever the file has ZIM_HAS_MIPS set - passing plain
@@ -822,15 +860,15 @@ ReplacedTexture::LoadLevelResult ReplacedTexture::LoadLevelData(VFSFileReference
 		// We only use the first level for now.
 		int numLevels = LoadZIMPtr(&zim[0], fileSize, w, h, &f, image);
 		if (numLevels > 0) {
-			if (w[0] > level.w || h[0] > level.h) {
+			if (w[0] > level.w || h[0] > level.h || (f & ZIM_FORMAT_MASK) != ZIM_RGBA8888) {
 				ERROR_LOG(Log::TexReplacement, "Texture replacement changed since header read: %s", filename.c_str());
 				free(image[0]);
 				return LoadLevelResult::LOAD_ERROR;
 			}
 
-			out.resize(level.w * level.h * 4);
+			out.resize((size_t)level.w * level.h * 4);
 			if (w[0] == level.w) {
-				memcpy(&out[0], image[0], level.w * 4 * level.h);
+				memcpy(&out[0], image[0], (size_t)level.w * 4 * h[0]);
 			} else {
 				for (int y = 0; y < h[0]; ++y) {
 					memcpy(&out[level.w * 4 * y], image[0] + w[0] * 4 * y, w[0] * 4);
@@ -853,7 +891,7 @@ ReplacedTexture::LoadLevelResult ReplacedTexture::LoadLevelData(VFSFileReference
 		std::string pngdata;
 		pngdata.resize(fileSize);
 		pngdata.resize(vfs_->Read(openFile, &pngdata[0], fileSize));
-		vfs_->CloseFile(openFile);
+		closeFile();
 
 		int w = 0, h = 0;
 		unsigned char *indices = nullptr;
@@ -880,7 +918,7 @@ ReplacedTexture::LoadLevelResult ReplacedTexture::LoadLevelData(VFSFileReference
 		std::string pngdata;
 		pngdata.resize(fileSize);
 		pngdata.resize(vfs_->Read(openFile, &pngdata[0], fileSize));
-		vfs_->CloseFile(openFile);
+		closeFile();
 		if (!png_image_begin_read_from_memory(&png, &pngdata[0], pngdata.size())) {
 			ERROR_LOG(Log::TexReplacement, "Could not load texture replacement info: %s - %s (zip)", filename.c_str(), png.message);
 			return LoadLevelResult::LOAD_ERROR;
@@ -922,7 +960,7 @@ ReplacedTexture::LoadLevelResult ReplacedTexture::LoadLevelData(VFSFileReference
 		return LoadLevelResult::CONTINUE;
 	} else {
 		WARN_LOG(Log::TexReplacement, "Don't know how to load this image type! %d", (int)imageType);
-		vfs_->CloseFile(openFile);
+		closeFile();
 	}
 	return LoadLevelResult::LOAD_ERROR;
 }
@@ -1006,9 +1044,21 @@ bool ReplacedTexture::CopyLevelTo(int level, uint8_t *out, size_t outDataSize, i
 		WARN_LOG(Log::TexReplacement, "Level %d is empty", level);
 		return false;
 	}
+	if (info.w > outW || info.h > outH) {
+		WARN_LOG(Log::TexReplacement, "Level %d (%dx%d) is bigger than its padded size %dx%d", level, info.w, info.h, outW, outH);
+		return false;
+	}
 
 	int blockSize;
-	if (!Draw::DataFormatIsBlockCompressed(fmt, &blockSize)) {
+	const bool blockCompressed = Draw::DataFormatIsBlockCompressed(fmt, &blockSize);
+	const size_t needed = blockCompressed ? (size_t)((outW + 3) / 4) * ((outH + 3) / 4) * blockSize : (size_t)rowPitch * (outH - 1) + outW * 4;
+	// A zero size disables the check, like for the other copies.
+	if (outDataSize != 0 && outDataSize < needed) {
+		WARN_LOG(Log::TexReplacement, "Level %d doesn't fit the buffer (%d < %d)", level, (int)outDataSize, (int)needed);
+		return false;
+	}
+
+	if (!blockCompressed) {
 		if (fmt != Draw::DataFormat::R8G8B8A8_UNORM) {
 			ERROR_LOG(Log::TexReplacement, "Unexpected linear data format");
 			return false;

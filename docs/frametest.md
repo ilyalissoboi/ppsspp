@@ -32,6 +32,10 @@ printed and a self-contained HTML report is written to
 Exit code is `0` if all tests passed, `1` if anything failed, `2` on
 configuration/usage errors.
 
+A large set goes much faster with `--jobs N` (`-j N`), which renders N dumps
+at once, each in its own headless process: 16 jobs take a set of over a
+thousand dumps from 25 minutes to 2. The results and the report are the same.
+
 ## Configuration
 
 The configuration is a single JSON file. All relative paths are resolved
@@ -146,6 +150,11 @@ keep depth at higher precision without the GE's rounding, so their u16 is
 `.f32` version keeps the fraction, which shows whether two draws of the same
 surface meet a depth test like `>=`.
 
+`--stencil-save=<file>` does the same for the stencil buffer: a u32 width and height, then a u8 per pixel.
+With `--replay-end=N` and `--screenshot-render-target`, these show the render target partway through a
+dump, which is how to find the draw where a hardware backend's stencil or color first parts from the
+software renderer's.
+
 ## Command line options
 
 ```
@@ -183,7 +192,16 @@ python3 frametests.py frametests/frametests.json --adb
 ```
 
 The first run pushes the binary, `assets/` and the dumps to `/data/local/tmp/ppsspp-frametests`; later runs
-only push what changed. The variants default to `vulkan=--graphics=vulkan --dump-compat,gl=--graphics=gles
+only push what changed. With `--filter`, only the matching dumps are pushed, which is much quicker for a
+handful of dumps than the whole set (the frame dumps repo is around a gigabyte):
+
+```bash
+python3 frametests.py ../ppsspp-framedumps/frametests.json --adb=SERIAL --filter="silent hill"
+```
+
+`--filter` is a single case-insensitive substring of the dump's path, so a set that no one substring picks
+out takes one run per substring. Dumps already on the device from earlier runs stay there, and only those
+asked for run. `--ios` copies only the matching dumps in the same way. The variants default to `vulkan=--graphics=vulkan --dump-compat,gl=--graphics=gles
 --dump-compat`, and `--host-args` (default `--graphics=vulkan --dump-compat`) sets how the host renders its
 side. `--dump-compat` applies the game's `compat.ini` settings, which headless otherwise skips for dumps;
 without them some games look wrong on every backend (Coded Arms needs `AccurateSplines`). A failing test's diff image shows host, device and the
@@ -358,3 +376,11 @@ printf ':sleep 6\ngpu.record.dump\n:wait gpu.record.dump 60\n:quit\n' | \
 ```
 
 The reply's `uri` is a base64 `data:` URI holding the `.ppdmp`.
+
+To dump a particular frame, headless can do it by emulated time instead, which lands on the same frame every
+run. Find it with `--screenshot-at` first (a series one frame apart), then record it:
+
+```bash
+build/PPSSPPHeadless game.iso --state=STATE.ppst --graphics=vulkan --timeout-emulated=1 \
+	--record-dump-at=0.5334:frame.ppdmp
+```

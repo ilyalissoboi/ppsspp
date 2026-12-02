@@ -78,10 +78,6 @@ public:
 	int height;
 	GLuint colorDepth = 0;
 	bool z_stencil_;
-#ifdef __LIBRETRO__
-	GLRFramebuffer *vrRight = nullptr;
-	unsigned vrGeneration = 0;
-#endif
 
 private:
 	std::string tag_;
@@ -204,9 +200,12 @@ public:
 		GLenum type;
 		GLboolean normalized;
 		intptr_t offset;
+		// 1: from the draw's second vertex buffer, with stride1.
+		int stream = 0;
 	};
 	std::vector<Entry> entries;
 	int stride;
+	int stride1 = 0;
 	int semanticsMask_ = 0;
 };
 
@@ -355,13 +354,14 @@ public:
 		return step.create_program.program;
 	}
 
-	GLRInputLayout *CreateInputLayout(const std::vector<GLRInputLayout::Entry> &entries, int stride) {
+	GLRInputLayout *CreateInputLayout(const std::vector<GLRInputLayout::Entry> &entries, int stride, int stride1 = 0) {
 		std::lock_guard<std::mutex> lock(initStepsMutex_);
 		GLRInitStep &step = initSteps_.push_uninitialized();
 		step.stepType = GLRInitStepType::CREATE_INPUT_LAYOUT;
 		step.create_input_layout.inputLayout = new GLRInputLayout();
 		step.create_input_layout.inputLayout->entries = entries;
 		step.create_input_layout.inputLayout->stride = stride;
+		step.create_input_layout.inputLayout->stride1 = stride1;
 		for (auto &iter : step.create_input_layout.inputLayout->entries) {
 			step.create_input_layout.inputLayout->semanticsMask_ |= 1 << iter.location;
 		}
@@ -660,20 +660,6 @@ public:
 		memcpy(data.uniformMatrix4.m, udata, sizeof(float) * 16);
 	}
 
-	void SetUniformM4x4Stereo(const char *name, const GLint *loc, const float *left, const float *right) {
-		_dbg_assert_(curRenderStep_ && curRenderStep_->stepType == GLRStepType::RENDER);
-#ifdef _DEBUG
-		_dbg_assert_(curProgram_);
-#endif
-		GLRRenderData &data = curRenderStep_->commands.push_uninitialized();
-		data.cmd = GLRRenderCommand::UNIFORMSTEREOMATRIX;
-		data.uniformStereoMatrix4.name = name;
-		data.uniformStereoMatrix4.loc = loc;
-		data.uniformStereoMatrix4.mData = new float[32];
-		memcpy(&data.uniformStereoMatrix4.mData[0], left, sizeof(float) * 16);
-		memcpy(&data.uniformStereoMatrix4.mData[16], right, sizeof(float) * 16);
-	}
-
 	void SetUniformM4x4(const char *name, const float *udata) {
 		_dbg_assert_(curRenderStep_ && curRenderStep_->stepType == GLRStepType::RENDER);
 #ifdef _DEBUG
@@ -802,13 +788,16 @@ public:
 		data.clear.scissorH = scissorH;
 	}
 
-	void Draw(GLRInputLayout *inputLayout, GLRBuffer *vertexBuffer, uint32_t vertexOffset, GLenum mode, int first, int count) {
+	// vertexBuffer1 is for the input layout's stream 1 entries, if it has any.
+	void Draw(GLRInputLayout *inputLayout, GLRBuffer *vertexBuffer, uint32_t vertexOffset, GLenum mode, int first, int count, GLRBuffer *vertexBuffer1 = nullptr, uint32_t vertexOffset1 = 0) {
 		_dbg_assert_(vertexBuffer && curRenderStep_ && curRenderStep_->stepType == GLRStepType::RENDER);
 		GLRRenderData &data = curRenderStep_->commands.push_uninitialized();
 		data.cmd = GLRRenderCommand::DRAW;
 		data.draw.inputLayout = inputLayout;
 		data.draw.vertexOffset = vertexOffset;
 		data.draw.vertexBuffer = vertexBuffer;
+		data.draw.vertexBuffer1 = vertexBuffer1;
+		data.draw.vertexOffset1 = vertexOffset1;
 		data.draw.indexBuffer = nullptr;
 		data.draw.mode = mode;
 		data.draw.first = first;
@@ -819,13 +808,15 @@ public:
 	// Would really love to have a basevertex parameter, but impossible in unextended GLES, without glDrawElementsBaseVertex, unfortunately.
 	// If maxIndex is known (>= 0), it's passed on to the driver through glDrawRangeElements, which saves drivers that need the index
 	// range (like Panfrost) from scanning the index data on the CPU for every draw.
-	void DrawIndexed(GLRInputLayout *inputLayout, GLRBuffer *vertexBuffer, uint32_t vertexOffset, GLRBuffer *indexBuffer, uint32_t indexOffset, GLenum mode, int count, GLenum indexType, int instances = 1, int maxIndex = -1) {
+	void DrawIndexed(GLRInputLayout *inputLayout, GLRBuffer *vertexBuffer, uint32_t vertexOffset, GLRBuffer *indexBuffer, uint32_t indexOffset, GLenum mode, int count, GLenum indexType, int instances = 1, int maxIndex = -1, GLRBuffer *vertexBuffer1 = nullptr, uint32_t vertexOffset1 = 0) {
 		_dbg_assert_(vertexBuffer && indexBuffer && curRenderStep_ && curRenderStep_->stepType == GLRStepType::RENDER);
 		GLRRenderData &data = curRenderStep_->commands.push_uninitialized();
 		data.cmd = GLRRenderCommand::DRAW;
 		data.draw.inputLayout = inputLayout;
 		data.draw.vertexOffset = vertexOffset;
 		data.draw.vertexBuffer = vertexBuffer;
+		data.draw.vertexBuffer1 = vertexBuffer1;
+		data.draw.vertexOffset1 = vertexOffset1;
 		data.draw.indexBuffer = indexBuffer;
 		data.draw.indexOffset = indexOffset;
 		data.draw.mode = mode;
@@ -888,12 +879,6 @@ public:
 		return queueRunner_.GetGLString(name);
 	}
 
-	// Used during Android-style ugly shutdown. No need to have a way to set it back because we'll be
-	// destroyed.
-	void SetSkipGLCalls() {
-		skipGLCalls_ = true;
-	}
-
 	int GetNumSteps() const {
 		return (int)steps_.size();
 	}
@@ -948,8 +933,6 @@ private:
 	bool syncDone_ = false;
 
 	GLDeleter deleter_;
-	// Set from either thread, read on the render thread.
-	std::atomic<bool> skipGLCalls_{false};
 
 	int curFrame_ = 0;
 

@@ -12,8 +12,9 @@ for it:
 | Doc | When you need it |
 |---|---|
 | [docs/building.md](docs/building.md) | Build commands for every target (VS/MSBuild, CMake, UWP, legacy Android NDK, libretro), unit tests, pspautotests |
-| [docs/android-device-testing.md](docs/android-device-testing.md) | Running a build on a real Android device or a Quest over adb: installing the build you think you are, forcing activity recreates, measuring retained activities, VR |
-| [docs/debugging.md](docs/debugging.md) | Driving the WebSocket debugger and PPSSPPHeadless from a script, measuring a commercial game with headless, comparing binaries' speed (`Tools/headless_bench.py`), finding a game's hot JIT blocks (`--jit-profile`), breakpoint reliability per CPU backend, debugging a game that works on hardware, finding and hashing a game function (like its own `memcpy`) for `ReplaceTables` when hardware backends miss CPU writes to VRAM |
+| [docs/android-device-testing.md](docs/android-device-testing.md) | Running a build on a real Android device or a Quest over adb: installing the build you think you are, forcing activity recreates, measuring retained activities, VR, running the C++ unit tests on a device (`Tools/android_unittest.py`), starting the app with options (`Tools/android_run.py`), the storage tests that exercise content URIs in the app (`Tools/android_storage_test.py`), and timing or profiling a game with headless on a device without copying the game to it (a savestate alone, or `Tools/serve_games.py` over `adb reverse`) |
+| [docs/android-todo.md](docs/android-todo.md) | Known Android Java issues found in reviews and not fixed yet - check before reviewing or changing that code |
+| [docs/debugging.md](docs/debugging.md) | Driving the WebSocket debugger and PPSSPPHeadless from a script, measuring a commercial game with headless, comparing binaries' speed (`Tools/headless_bench.py`), finding a game's hot JIT blocks (`--jit-profile`), timing the JIT compiler and checking a change to it leaves the IR and code alone (`--jit-bench`), finding what makes frames stall (`--profile-log`, `Tools/profile_report.py`), breakpoint reliability per CPU backend, debugging a game that works on hardware, finding and hashing a game function (like its own `memcpy`) for `ReplaceTables` when hardware backends miss CPU writes to VRAM |
 | [docs/DebuggerThreading.md](docs/DebuggerThreading.md) | `Core_RunOnCPUThread` / `g_frameMutex` / shutdown-lock rules - required reading before touching debugger code |
 | [docs/HLEModules.md](docs/HLEModules.md) | Adding an HLE module or function, and the seven build files a new source file goes in |
 | [docs/translations.md](docs/translations.md) | Translating UI strings with Tools/langtool |
@@ -37,7 +38,9 @@ for it:
 | [docs/kernel-hle-review.md](docs/kernel-hle-review.md) | Findings from a review pass over `Core/HLE/sceKernel*.cpp`, and what was verified clean |
 | [docs/shader-compilation.md](docs/shader-compilation.md) | Shader/pipeline compile stutter: where the time goes on MoltenVK (Metal's MSL compile, not glslang), the caches involved, how game-specific shaders are, and how to measure a cold start |
 | [docs/metal-backend.md](docs/metal-backend.md) | The Metal backend: shader translation, the render manager (recording, replay, pass merging), programmable blending, how it was tested against Vulkan, and what isn't done |
+| [docs/lag-sync.md](docs/lag-sync.md) | How lag sync ("Force real clock sync") paces emulation every millisecond and falls back to bursting, and how to benchmark it on a platform (speed near the host's limit, CPU cost, sleep lateness) |
 | [docs/async-savestates.md](docs/async-savestates.md) | How savestate compression and file I/O run on a worker thread: the save/load/rewind pipelines, ordering, memory rules, what stays synchronous, and testing slots with the `game.state.*` debugger commands |
+| [docs/render-manager-unification.md](docs/render-manager-unification.md) | The plan for one render manager interface across backends, thin3d on top of it, pipelines owned by the render managers, GL's uniform-cracking corner, and later game draws through it with a shared command list that frame effects (SSAO, inserted passes, frame interpolation) can edit |
 
 ## General instructions
 
@@ -219,6 +222,12 @@ UWP/PPSSPP_UWPMain.cpp
 android/jni/app-android.cpp
 libretro/libretro.cpp
 
+**Never include `Common/GPU/Vulkan/VulkanLoader.h` directly from `UI/`.** On Linux the Vulkan headers
+bring in X11, whose definitions (`Screen` among them) break `Common/UI/Screen.h`. Windows and Android
+builds don't show it, so it only fails on CI. The same goes for including UI headers (`View.h`, `Screen.h`) in a
+file that has the Vulkan ones. Put what UI code needs in a header without Vulkan includes, like
+`Common/GPU/Vulkan/VulkanDriverVars.h`, or pass the value in from the UI side.
+
 ## Reverse-engineering the firmware
 
 When a question about hardware behaviour can't be settled from the docs or from JPCSP - what a field in
@@ -305,6 +314,14 @@ it when you add a command.
 Keep commit messages focused, not overly long (although sometimes it's motivated if a single commit
 is super complex). Do not report things like 100/100 tests passed - that's a given, if tests break
 you aren't supposed to make a commit.
+
+**Be clear rather than clever**, in titles, commit bodies and PR descriptions alike. Prefer the plain
+word over the elegant one, say directly what was wrong and what changed, and don't make the reader
+decode a turn of phrase. A commit or PR title names the function or subsystem and the concrete
+situation that changes, with a plain verb: "Adhoc: Fix the length PtpSend reports after WOULD_BLOCK,
+TIMEOUT and DISCONNECTED", not a sentence about behaviour like "Adhoc: A PTP send that doesn't send
+everything says how much it did". The reader should know what changed from the title alone; the
+explanation goes in the body.
 
 When a commit fixes a GitHub issue, the title comes first as usual, then a blank line, then
 `- Fixes #N` as the first line of the body, then a blank line and the rest of the summary:

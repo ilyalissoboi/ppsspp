@@ -130,6 +130,10 @@ public:
 	int GetStack(int index, u32 stackPtr);
 	virtual bool GetMatrix24(GEMatrixType type, u32_le *result, u32 cmdbits);
 	virtual void ResetMatrices();
+	// Whether matrixVisible follows every matrix load. Only the software renderer's does; the others read
+	// gstate's matrices directly.
+	virtual bool TracksVisibleMatrices() const { return false; }
+	void CopyMatricesToVisible();
 	virtual void DoState(PointerWrap &p);
 	// Finishes drawing still queued for PSP memory (the software renderer can hold some past a stall).
 	virtual void FlushPendingDrawing() {}
@@ -169,11 +173,16 @@ public:
 	virtual bool PerformMemorySet(u32 dest, u8 v, int size);
 
 	virtual bool PerformReadbackToMemory(u32 dest, int size);
+	// Reads back the rows covering size bytes from the start of the framebuffer at dest, without waiting for the GPU:
+	// the data can be a frame or so old.
+	bool PerformDelayedReadbackToMemory(u32 dest, int size);
 	virtual bool PerformWriteColorFromMemory(u32 dest, int size);
 
 	// width is the stride. rectWidth, if set, is how many pixels of each row were written, which lets
 	// a write that starts partway into a framebuffer row be uploaded without clobbering the rest.
 	virtual void PerformWriteFormattedFromMemory(u32 addr, int size, int width, GEBufferFormat format, int rectWidth = 0);
+	// The CPU has written a width x height rectangle of pixels at addr, rows stride pixels apart.
+	virtual void PerformWriteRectFromMemory(u32 addr, int stride, int width, int height, GEBufferFormat format);
 	virtual bool PerformWriteStencilFromMemory(u32 dest, int size, WriteStencil flags);
 	// Reads the stencil of whole framebuffer rows into the alpha bytes in RAM, leaving the color alone.
 	// For games that test stencil with the CPU. Only 8888 for now.
@@ -243,7 +252,7 @@ public:
 		return videos_;
 	}
 
-	virtual void Flush();
+	void Flush();
 
 #ifdef USE_CRT_DBG
 #undef new
@@ -428,6 +437,8 @@ protected:
 	u64 startingTicks;
 	u32 cycleLastPC;
 	int cyclesExecuted;
+	// For the 30fps limit: when the last list started. Not saved.
+	u64 paceListStartTicks_ = 0;
 
 	bool resumingFromDebugBreak_ = false;
 	bool dumpNextFrame_ = false;

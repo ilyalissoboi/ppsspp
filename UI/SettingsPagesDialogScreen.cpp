@@ -54,6 +54,12 @@ void SettingsPagesDialogScreen::AddSettingsTab(const char *tag, std::string_view
 	});
 }
 
+void SettingsPagesDialogScreen::AddSettingsTabGap() {
+	if (!settingsTabs_.empty()) {
+		settingsTabs_.back().gapAfter = true;
+	}
+}
+
 void SettingsPagesDialogScreen::OpenPage(const char *tabTag, const char *linkKey) {
 	openTabTag_ = tabTag;
 	openLinkKey_ = linkKey;
@@ -91,10 +97,11 @@ void SettingsPagesDialogScreen::CreateSettingsTabContents(int settingsTab, UI::L
 	std::unique_ptr<SettingsPage> page = BuildPage(tab, &path, &titles, &helpTag);
 	if (settingsTab == stackRootTab_ && !path.empty()) {
 		// What tabs show when rotating to them.
+		const int shownTab = TabForStackRootItem(path[0]);
 		if (currentTabSetting_) {
-			*currentTabSetting_ = path[0];
+			*currentTabSetting_ = shownTab;
 		}
-		pagePaths_[settingsTabs_[path[0]].tag].assign(path.begin() + 1, path.end());
+		pagePaths_[settingsTabs_[shownTab].tag].assign(path.begin() + 1, path.end());
 	}
 
 	if (!searchText_.empty()) {
@@ -125,10 +132,14 @@ void SettingsPagesDialogScreen::CreateSettingsTabContents(int settingsTab, UI::L
 	const std::deque<SettingItem> &items = page->Items();
 	for (int i = 0; i < (int)items.size() && i < (int)tab.views.size(); i++) {
 		if (items[i].type == SettingType::Link && tab.views[i]) {
-			static_cast<Choice *>(tab.views[i])->OnClick.Add([this, settingsTab, i](UI::EventParams &) {
-				std::vector<int> path = pagePaths_[settingsTabs_[settingsTab].tag];
-				path.push_back(i);
-				ShowPage(settingsTab, path, 0);
+			static_cast<Choice *>(tab.views[i])->OnClick.Add([this, settingsTab, i, shownPath = path](UI::EventParams &) {
+				// See CreateNavBar.
+				if (pagePaths_[settingsTabs_[settingsTab].tag] != shownPath) {
+					return;
+				}
+				std::vector<int> nextPath = shownPath;
+				nextPath.push_back(i);
+				ShowPage(settingsTab, nextPath, 0);
 			});
 		}
 	}
@@ -147,17 +158,18 @@ void SettingsPagesDialogScreen::CreateSettingsTabContents(int settingsTab, UI::L
 	}
 }
 
-// Where you are, with the earlier pages clickable to go back to them. Also has the search button.
+// Creates the navigation bar, which shows where you are in the settings tree, with the previous pages
+// clickable if there's room (horizontal layout). Also has the search and help buttons.
 void SettingsPagesDialogScreen::CreateNavBar(UI::ViewGroup *parent, int settingsTab, const std::vector<std::string> &titles, const std::string &helpTag) {
 	using namespace UI;
 	const SettingsTab &tab = settingsTabs_[settingsTab];
-	const Margins barPadding(12, 0, 8, 0);
-	LinearLayout *bar = parent->Add(new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, ITEM_HEIGHT, Margins(0, 8))));
+	const Margins barPadding(12, 0, 12, 0);
+	LinearLayout *bar = parent->Add(new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, ITEM_HEIGHT, Margins(0, 12))));
 	bar->SetPadding(barPadding);
 	bar->SetSpacing(8.0f);
 
 	// When stacked in portrait, there's no other back button, so it's always there, and leaves the screen from the root page.
-	if (stacked_ || !searchText_.empty() || !pagePaths_[tab.tag].empty()) {
+	if (stacked_ || !searchText_.empty()) {
 		Choice *backButton = bar->Add(new Choice(ImageID("I_CHEVRON_LEFT"), new LinearLayoutParams(ITEM_HEIGHT, ITEM_HEIGHT)));
 		backButton->SetRoundCorners(RoundCorners::All);
 		backButton->OnClick.Add([this, settingsTab](UI::EventParams &) {
@@ -168,6 +180,7 @@ void SettingsPagesDialogScreen::CreateNavBar(UI::ViewGroup *parent, int settings
 	}
 
 	// Portrait has no room for the whole path, and the back button goes up it.
+	const std::vector<int> shownPath = pagePaths_[tab.tag];
 	int firstShownTitle = stacked_ ? (int)titles.size() - 1 : 0;
 	for (int i = firstShownTitle; i < (int)titles.size(); i++) {
 		if (i > firstShownTitle) {
@@ -181,8 +194,13 @@ void SettingsPagesDialogScreen::CreateNavBar(UI::ViewGroup *parent, int settings
 		}
 		Choice *crumb = bar->Add(new Choice(titles[i], new LinearLayoutParams(WRAP_CONTENT, ITEM_HEIGHT, 0.0f, Gravity::G_VCENTER)));
 		crumb->SetRoundCorners(RoundCorners::All);
-		crumb->OnClick.Add([this, settingsTab, i](UI::EventParams &) {
-			std::vector<int> path = pagePaths_[settingsTabs_[settingsTab].tag];
+		crumb->OnClick.Add([this, settingsTab, i, shownPath](UI::EventParams &) {
+			// Input is handled before the queued clicks, and the views are only recreated in the next update.
+			// So back, or another click in the same frame, can already have left this page.
+			if (pagePaths_[settingsTabs_[settingsTab].tag] != shownPath || i >= (int)shownPath.size()) {
+				return;
+			}
+			std::vector<int> path = shownPath;
 			int focusItem = path[i];  // The link to the page we're leaving.
 			path.resize(i);
 			ShowPage(settingsTab, path, focusItem);
@@ -252,7 +270,7 @@ void SettingsPagesDialogScreen::SetSearchText(std::string_view text) {
 void SettingsPagesDialogScreen::ShowPage(int settingsTab, const std::vector<int> &path, int itemIndex) {
 	if (stacked_ && settingsTab != stackRootTab_) {
 		std::vector<int> rootPath = path;
-		rootPath.insert(rootPath.begin(), settingsTab);
+		rootPath.insert(rootPath.begin(), StackRootItemForTab(settingsTab));
 		ShowPage(stackRootTab_, rootPath, itemIndex);
 		return;
 	}
@@ -291,7 +309,31 @@ void SettingsPagesDialogScreen::BuildStackRootPage(SettingsPage *page) {
 		if (!tab.helpTag.empty()) {
 			link.helpTag = tab.helpTag.c_str();
 		}
+		// A header without a title starts a new group.
+		if (tab.gapAfter && t + 1 < stackRootTab_) {
+			page->Header();
+		}
 	}
+}
+
+// The gaps are items too.
+int SettingsPagesDialogScreen::StackRootItemForTab(int settingsTab) const {
+	int item = settingsTab;
+	for (int t = 0; t < settingsTab; t++) {
+		if (settingsTabs_[t].gapAfter) {
+			item++;
+		}
+	}
+	return item;
+}
+
+int SettingsPagesDialogScreen::TabForStackRootItem(int item) const {
+	for (int t = 0; t < stackRootTab_; t++) {
+		if (StackRootItemForTab(t) == item) {
+			return t;
+		}
+	}
+	return -1;
 }
 
 // A page asked for with OpenPage.
@@ -409,10 +451,9 @@ bool SettingsPagesDialogScreen::SearchPage(UI::ViewGroup *parent, int settingsTa
 	const I18NCat cat = page.DefaultCat();
 	const std::deque<SettingItem> &items = page.Items();
 
-	// A matching header shows its whole section, and a matching hint the setting it belongs to.
+	// A matching header shows its whole section.
 	std::vector<bool> show(items.size());
 	bool sectionMatches = false;
-	int lastSetting = -1;
 	for (int i = 0; i < (int)items.size(); i++) {
 		const SettingItem &item = items[i];
 		bool matches = SettingTextMatches(item.text, cat, searchText_);
@@ -420,16 +461,13 @@ bool SettingsPagesDialogScreen::SearchPage(UI::ViewGroup *parent, int settingsTa
 		case SettingType::Header:
 			sectionMatches = matches;
 			break;
-		case SettingType::Hint:
-			if (matches && lastSetting >= 0) {
-				show[lastSetting] = true;
-			}
-			break;
 		case SettingType::Description:
 			break;
 		default:
-			lastSetting = i;
-			show[i] = matches || sectionMatches;
+			if (!item.hint.empty() && SettingTextMatches(item.hint, cat, searchText_)) {
+				matches = true;
+			}
+			show[i] = item.visible && (matches || sectionMatches);
 			break;
 		}
 	}
@@ -463,7 +501,7 @@ bool SettingsPagesDialogScreen::SearchPage(UI::ViewGroup *parent, int settingsTa
 			group = parent->Add(new ChoiceGroup(headerTitle));
 		}
 		// Goes to the setting, highlighted, or opens the page that a link leads to.
-		Choice *result = group->Add(new Choice(item.text.Translate(cat)));
+		Choice *result = group->Add(new Choice(item.searchLabel.empty() ? item.text.Translate(cat) : std::string_view(item.searchLabel)));
 		result->SetIconRight(ImageID("I_CHEVRON_RIGHT"));
 		std::vector<int> pagePath = path;
 		int focusItem = i;
@@ -503,7 +541,10 @@ void SettingsPagesDialogScreen::GoToPage(int settingsTab, const std::vector<int>
 	if (!stacked_) {
 		// The tab strip keeps showing its tab when the views are recreated. This creates the tab if it wasn't
 		// already, so it has to come before ShowPage, or that would take the item to focus.
-		SetCurrentTab(settingsTabs_[settingsTab].tabIndex);
+		int tabIndex = settingsTabs_[settingsTab].tabIndex;
+		// TabChanged comes later, and mustn't go back to the root page.
+		keepPageOnTabChange_ = GetCurrentTab() != tabIndex;
+		SetCurrentTab(tabIndex);
 	}
 	ShowPage(settingsTab, path, itemIndex);
 	pendingHighlight_ = true;
@@ -538,6 +579,8 @@ void SettingsPagesDialogScreen::update() {
 
 void SettingsPagesDialogScreen::CreateViews() {
 	settingsTabs_.clear();
+	// The old tab strip's TabChanged won't come.
+	keepPageOnTabChange_ = false;
 	pendingFocusView_ = nullptr;
 	highlightedView_ = nullptr;
 
@@ -568,7 +611,7 @@ void SettingsPagesDialogScreen::CreateViews() {
 		}
 		if (showTab >= 0) {
 			std::vector<int> rootPath = pagePaths_[settingsTabs_[showTab].tag];
-			rootPath.insert(rootPath.begin(), showTab);
+			rootPath.insert(rootPath.begin(), StackRootItemForTab(showTab));
 			pagePaths_[rootTab.tag] = rootPath;
 		}
 
@@ -593,7 +636,51 @@ int SettingsPagesDialogScreen::InitialTab() {
 	return pendingTab_ >= 0 ? settingsTabs_[pendingTab_].tabIndex : -1;
 }
 
-// Picking a tab means leaving the search for it.
+// Picking a tab means leaving the search for it. The tab opens on its root page, unless a search result
+// on it is being shown.
 void SettingsPagesDialogScreen::TabChanged(int tab) {
+	int settingsTab = CurrentSettingsTab();
+	if (keepPageOnTabChange_) {
+		keepPageOnTabChange_ = false;
+	} else if (settingsTab >= 0 && !pagePaths_[settingsTabs_[settingsTab].tag].empty()) {
+		pagePaths_[settingsTabs_[settingsTab].tag].clear();
+		// Leaving the search recreates all the views anyway.
+		if (searchText_.empty()) {
+			RecreateTabContents(settingsTab);
+		}
+	}
 	SetSearchText("");
+}
+
+// Without recreating the other views, so the tab can be switched to while sliding in.
+void SettingsPagesDialogScreen::RecreateTabContents(int settingsTab) {
+	UI::ViewGroup *contents = tabHolder_->GetTabContentViews()[settingsTabs_[settingsTab].tabIndex];
+	if (!contents) {
+		// Not created yet. It will be with the page.
+		return;
+	}
+	ClearHighlight();
+	pendingFocusView_ = nullptr;
+	contents->Clear();
+	bool wasCreatingViews = IsCreatingViews();
+	SetCreatingViews(true);
+	CreateSettingsTabContents(settingsTab, static_cast<UI::LinearLayout *>(contents));
+	SetCreatingViews(wasCreatingViews);
+}
+
+// Picking the tab that's shown goes back up to its root page. Not while showing search results, which aren't
+// on a page.
+void SettingsPagesDialogScreen::TabReselected(int tab) {
+	if (!searchText_.empty()) {
+		return;
+	}
+	int settingsTab = CurrentSettingsTab();
+	if (settingsTab < 0) {
+		return;
+	}
+	const std::vector<int> &path = pagePaths_[settingsTabs_[settingsTab].tag];
+	if (path.empty()) {
+		return;
+	}
+	ShowPage(settingsTab, {}, path[0]);  // Focuses the link to the page we're leaving.
 }

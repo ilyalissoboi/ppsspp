@@ -47,6 +47,7 @@
 #include <vector>
 #include <string>
 #include <sstream>
+#include <thread>
 
 #include <map>
 #include <unordered_map>
@@ -85,6 +86,7 @@
 #include "Common/System/System.h"
 #include "Common/Thread/ThreadUtil.h"
 #include "Common/Data/Format/IniFile.h"
+#include "Common/Profiler/Profiler.h"
 #include "Common/TimeUtil.h"
 
 #include "Common/ArmEmitter.h"
@@ -95,8 +97,10 @@
 #include "Common/StringUtils.h"
 #include "Core/Config.h"
 #include "Core/ConfigSettings.h"
+#include "Core/HW/StereoResampler.h"
 #include "Common/Data/Convert/ColorConv.h"
 #include "Common/File/VFS/VFS.h"
+#include "Common/File/VFS/DirectoryReader.h"
 #include "Common/Math/fast/fast_matrix.h"
 #include "Common/Serialize/Serializer.h"
 #include "Common/Serialize/SerializeFuncs.h"
@@ -110,6 +114,8 @@
 #include "Core/Util/BlockAllocator.h"
 #include "Core/Debugger/Breakpoints.h"
 #include "Core/Debugger/SymbolMap.h"
+#include "Common/UI/Context.h"
+#include "Common/UI/IconCache.h"
 #include "Common/UI/Root.h"
 #include "Common/UI/View.h"
 #include "Common/UI/ViewGroup.h"
@@ -127,6 +133,8 @@
 #include "Core/ControlMapper.h"
 #include "Core/HLE/sceCtrl.h"
 #include "Core/HLE/sceUsbMic.h"
+#include "Core/Util/MemStick.h"
+#include "Core/Util/StorageTest.h"
 #include "Core/Util/PathUtil.h"
 #include "Core/Util/PSARUnpack.h"
 #include "Core/MIPS/MIPSVFPUUtils.h"
@@ -140,6 +148,14 @@
 #include "Common/File/AndroidContentURI.h"
 #include "Common/System/Request.h"
 #include "Common/Render/Text/draw_text.h"
+// On Mac, USE_SDL3_TTF is defined but the Cocoa drawer is used, and draw_text_sdl.cpp isn't built.
+#if defined(USE_SDL3_TTF) && !PPSSPP_PLATFORM(MAC) && !PPSSPP_PLATFORM(IOS)
+#define HAVE_TEXT_DRAWER_SDL
+#include "Common/Render/Text/draw_text_sdl.h"
+#endif
+#if defined(_WIN32) && !PPSSPP_PLATFORM(UWP)
+#include "Common/Render/Text/draw_text_win.h"
+#endif
 #include "Common/Net/Resolve.h"
 #include "Core/RetroAchievementsQueue.h"
 #include "ext/rcheevos/include/rc_api_runtime.h"
@@ -181,6 +197,9 @@ float System_GetPropertyFloat(SystemProperty prop) {
 bool System_GetPropertyBool(SystemProperty prop) {
 	switch (prop) {
 	case SYSPROP_CAN_JIT:
+		return true;
+	case SYSPROP_IS_HEADLESS:
+		// Log failed asserts instead of popping up a dialog box.
 		return true;
 	default:
 		return false;
@@ -565,14 +584,22 @@ bool TestUtf8() {
 		EXPECT_TRUE(sanitized.substr(0, 3) == "abc");
 	}
 
-	// ConvertUTF8ToJavaModifiedUTF8 must simply drop an incomplete trailing
-	// sequence rather than asserting or crashing.
+	// ConvertUTF8ToJavaModifiedUTF8 must only output valid modified UTF-8, replacing bad bytes.
 	{
-		std::string input = "abc";
-		input += (char)0xF0;
+		const std::string replacement = "\xEF\xBF\xBD";  // U+FFFD
 		std::string output;
-		ConvertUTF8ToJavaModifiedUTF8(&output, input);
-		EXPECT_TRUE(output == "abc");
+
+		// An incomplete trailing sequence.
+		ConvertUTF8ToJavaModifiedUTF8(&output, std::string("abc\xF0"));
+		EXPECT_TRUE(output == "abc" + replacement);
+
+		// Bad bytes in the middle don't take the rest of the string with them.
+		ConvertUTF8ToJavaModifiedUTF8(&output, std::string("a\x80" "b\xC3?\xF0" "cd"));
+		EXPECT_TRUE(output == "a" + replacement + "b" + replacement + "?" + replacement + "cd");
+
+		// Valid 2 and 3 byte sequences are copied, NUL becomes C0 80, and a 4 byte one a surrogate pair.
+		ConvertUTF8ToJavaModifiedUTF8(&output, std::string("\xC3\xA9\xE2\x82\xAC", 5) + std::string(1, '\0') + "\xF0\x9F\x8E\xAE");
+		EXPECT_TRUE(output == std::string("\xC3\xA9\xE2\x82\xAC\xC0\x80\xED\xA0\xBC\xED\xBE\xAE"));
 	}
 
 	// ReplaceInvalidUTF8 must always return well-formed UTF-8, keeping the good parts.  This one
@@ -610,6 +637,23 @@ bool TestUtf8() {
 			EXPECT_TRUE(ReplaceInvalidUTF8(once) == once);
 		}
 	}
+
+	// Emoji detection, which picks color text rendering.
+	EXPECT_TRUE(CodepointIsProbablyEmoji(0x1F41B));  // bug
+	EXPECT_TRUE(CodepointIsProbablyEmoji(0x1F1EF));  // regional indicator J
+	EXPECT_TRUE(CodepointIsProbablyEmoji(0x231A));  // watch, first BMP range
+	EXPECT_TRUE(CodepointIsProbablyEmoji(0x2705));  // check mark button
+	EXPECT_TRUE(CodepointIsProbablyEmoji(0x2B55));  // circle, last BMP range
+	EXPECT_FALSE(CodepointIsProbablyEmoji('A'));
+	EXPECT_FALSE(CodepointIsProbablyEmoji(0x2600));  // sun, text by default
+	EXPECT_FALSE(CodepointIsProbablyEmoji(0x2713));  // check mark
+	EXPECT_FALSE(CodepointIsProbablyEmoji(0x2B56));
+	EXPECT_FALSE(CodepointIsProbablyEmoji(0x20000));  // CJK extension B
+	EXPECT_FALSE(CodepointIsProbablyEmoji(0x1D400));  // mathematical bold A
+	EXPECT_TRUE(AnyEmojiInString("Hi \xF0\x9F\x90\x9B", 7));
+	EXPECT_TRUE(AnyEmojiInString("\xE2\x98\x80\xEF\xB8\x8F", 6));  // sun + U+FE0F
+	EXPECT_FALSE(AnyEmojiInString("\xE2\x98\x80 sun", 7));
+	EXPECT_FALSE(AnyEmojiInString("\xF0\xA0\x80\x80", 4));  // CJK extension B
 
 	return true;
 }
@@ -1962,6 +2006,237 @@ bool TestSymbolMap() {
 	return true;
 }
 
+// Saving a symbol map and loading it back, as the debugger does while a game is running: its modules
+// are loaded then, possibly at other addresses than when the map was saved.
+// The frame profiler: per-frame totals from nested scopes, and threads coming and going (more of them
+// than there are lanes) while frames are being totalled. Only does anything with USE_PROFILER.
+bool TestProfiler() {
+#ifdef USE_PROFILER
+	// Busy, not sleeping: sleeps have a scope of their own.
+	auto spin = [](int ms) {
+		const double end = time_now_d() + ms * 0.001;
+		while (time_now_d() < end) {
+		}
+	};
+	PROFILE_INIT();
+
+	// What a scope costs while the profiler is off, against the same loop without one. For information:
+	// it's compiled into every build.
+	{
+		Profiler_SetEnabled(false);
+		volatile int sink = 0;
+		const int n = 20000000;
+		const double t0 = time_now_d();
+		for (int i = 0; i < n; i++) {
+			sink = sink + 1;
+		}
+		const double t1 = time_now_d();
+		for (int i = 0; i < n; i++) {
+			PROFILE_THIS_SCOPE("test_off");
+			sink = sink + 1;
+		}
+		const double t2 = time_now_d();
+		printf("Profiler off: %0.2f ns per scope (the loop alone takes %0.2f ns)\n", ((t2 - t1) - (t1 - t0)) / n * 1e9, (t1 - t0) / n * 1e9);
+		// And while on, for information: two clock reads, which some kernels trap (0.28 us each on a Galaxy S8).
+		Profiler_SetEnabled(true);
+		const int m = 2000000;
+		const double t3 = time_now_d();
+		for (int i = 0; i < m; i++) {
+			PROFILE_THIS_SCOPE("test_on");
+			sink = sink + 1;
+		}
+		const double t4 = time_now_d();
+		uint64_t ticks = 0;
+		for (int i = 0; i < m; i++) {
+			ticks += time_now_fast_ticks();
+		}
+		const double t5 = time_now_d();
+		printf("Profiler on: %0.2f ns per scope. Reading the clock: %0.2f ns (%d)\n", (t4 - t3) / m * 1e9, (t5 - t4) / m * 1e9, (int)(ticks & 1));
+		Profiler_SetEnabled(false);
+	}
+
+	Profiler_SetEnabled(true);
+	PROFILE_END_FRAME();
+
+	{
+		PROFILE_THIS_SCOPE("test_outer");
+		spin(20);
+		{
+			PROFILE_THIS_SCOPE("test_inner");
+			spin(30);
+		}
+	}
+	PROFILE_END_FRAME();
+
+	int outerCat = -1, innerCat = -1;
+	for (int i = 0; i < Profiler_GetNumCategories(); i++) {
+		if (!strcmp(Profiler_GetCategoryName(i), "test_outer"))
+			outerCat = i;
+		if (!strcmp(Profiler_GetCategoryName(i), "test_inner"))
+			innerCat = i;
+	}
+	EXPECT_TRUE(outerCat >= 0 && innerCat >= 0);
+	const int len = Profiler_GetHistoryLength();
+	std::vector<float> outer(len), inner(len);
+	std::vector<int> counts(len);
+	// This thread's lane is the one with test_inner time in it.
+	int lane = -1;
+	for (int t = 0; t < Profiler_GetNumThreads(); t++) {
+		Profiler_GetHistory(innerCat, t, inner.data(), len);
+		if (inner[len - 1] > 0.0f)
+			lane = t;
+	}
+	EXPECT_TRUE(lane >= 0);
+	Profiler_GetHistory(outerCat, lane, outer.data(), len);
+	Profiler_GetHistory(innerCat, lane, inner.data(), len);
+	Profiler_GetHistoryCounts(innerCat, lane, counts.data(), len);
+	// Outer gets only its own time, not the inner scope's.
+	EXPECT_TRUE(outer[len - 1] >= 0.019f && outer[len - 1] < 0.035f);
+	EXPECT_TRUE(inner[len - 1] >= 0.029f && inner[len - 1] < 0.045f);
+	EXPECT_EQ_INT(counts[len - 1], 1);
+
+	// A scope open across a frame end is split between the frames.
+	{
+		PROFILE_THIS_SCOPE("test_outer");
+		spin(10);
+		PROFILE_END_FRAME();
+		spin(10);
+	}
+	PROFILE_END_FRAME();
+	Profiler_GetHistory(outerCat, lane, outer.data(), len);
+	EXPECT_TRUE(outer[len - 2] >= 0.009f && outer[len - 2] < 0.025f);
+	EXPECT_TRUE(outer[len - 1] >= 0.009f && outer[len - 1] < 0.025f);
+
+	// Short-lived threads, more at once than there are lanes, while another thread ends frames and
+	// reads the events.
+	std::atomic<bool> stop{};
+	std::thread reader([&] {
+		std::vector<ProfilerEvent> events;
+		while (!stop) {
+			PROFILE_END_FRAME();
+			for (int t = 0; t < Profiler_GetNumThreads(); t++) {
+				events.clear();
+				Profiler_GetEvents(t, 0, Profiler_Now(), &events);
+			}
+			std::this_thread::yield();
+		}
+	});
+	for (int round = 0; round < 4; round++) {
+		std::vector<std::thread> threads;
+		for (int i = 0; i < 40; i++) {
+			threads.emplace_back([] {
+				for (int j = 0; j < 2000; j++) {
+					PROFILE_THIS_SCOPE("test_a");
+					PROFILE_THIS_SCOPE("test_b");
+					for (int k = 0; k < 40; k++) {
+						PROFILE_THIS_SCOPE("test_c");
+						PROFILE_LABEL((k & 1) ? "odd" : "even");
+					}
+				}
+			});
+		}
+		for (auto &t : threads) {
+			t.join();
+		}
+	}
+	stop = true;
+	reader.join();
+	EXPECT_TRUE(Profiler_GetNumThreads() <= 32);
+	Profiler_SetEnabled(false);
+#endif
+	return true;
+}
+
+bool TestSymbolMapFiles() {
+	const u32 kModStart = 0x08804000;
+	const u32 kModSize = 0x00010000;
+	const u32 kMovedStart = 0x08900000;
+	const Path ppmap = UnitTestTempPath("unittest_symbols.ppmap");
+	const Path sym = UnitTestTempPath("unittest_symbols.sym");
+
+	SymbolMap saved;
+	saved.AddModule("TEST", kModStart, kModSize);
+	saved.AddFunction("func", kModStart + 0x100, 0x40);
+	saved.AddData(kModStart + 0x400, 0x20, DATATYPE_WORD);
+	saved.AddData(kModStart + 0x500, 0x10, DATATYPE_BYTE);
+	saved.AddLabel("named_data", kModStart + 0x500);
+	// Absolute: outside any module.
+	saved.AddFunction("absolute", 0x08A00000, 0x20, 0);
+	// A module that isn't loaded any more.
+	saved.AddModule("GONE", 0x08B00000, 0x1000);
+	saved.AddFunction("gone_func", 0x08B00100, 0x40);
+	saved.UnloadModule(0x08B00000, 0x1000);
+	saved.SortSymbols();
+	EXPECT_TRUE(saved.SaveSymbolMap(ppmap));
+	EXPECT_TRUE(saved.SaveNocashSym(sym));
+
+	// Loaded into a map where the module is loaded at another address now.
+	{
+		SymbolMap map;
+		map.AddModule("TEST", kMovedStart, kModSize);
+		EXPECT_TRUE(map.LoadSymbolMap(ppmap));
+		EXPECT_EQ_INT((int)map.GetFunctionStart(kMovedStart + 0x110), (int)(kMovedStart + 0x100));
+		EXPECT_EQ_STR(map.GetLabelString(kMovedStart + 0x100), std::string("func"));
+		EXPECT_EQ_INT((int)map.GetDataStart(kMovedStart + 0x404), (int)(kMovedStart + 0x400));
+		// Data without a name stays without one.
+		EXPECT_TRUE(map.GetLabelString(kMovedStart + 0x400).empty());
+		EXPECT_EQ_STR(map.GetLabelString(kMovedStart + 0x500), std::string("named_data"));
+		EXPECT_EQ_INT((int)map.GetFunctionStart(0x08A00000), 0x08A00000);
+		// Still loaded after loading the map, and unloading it takes its symbols along.
+		EXPECT_EQ_INT((int)map.getAllModules().size(), 2);
+		map.UnloadModule(kMovedStart, kModSize);
+		EXPECT_EQ_INT((int)map.GetFunctionStart(kMovedStart + 0x100), (int)SymbolMap::INVALID_ADDRESS);
+		// The module that wasn't loaded comes back when it is.
+		map.AddModule("GONE", 0x08C00000, 0x1000);
+		EXPECT_EQ_INT((int)map.GetFunctionStart(0x08C00100), 0x08C00100);
+	}
+
+	// Loaded at boot, before any module, as System.cpp does.
+	{
+		SymbolMap map;
+		EXPECT_TRUE(map.LoadSymbolMap(ppmap));
+		map.AddModule("TEST", kMovedStart, kModSize);
+		EXPECT_EQ_INT((int)map.GetFunctionStart(kMovedStart + 0x100), (int)(kMovedStart + 0x100));
+		EXPECT_EQ_INT((int)map.GetDataStart(kMovedStart + 0x400), (int)(kMovedStart + 0x400));
+	}
+
+	// Saved again, it's the same file.
+	{
+		SymbolMap map;
+		map.AddModule("TEST", kModStart, kModSize);
+		EXPECT_TRUE(map.LoadSymbolMap(ppmap));
+		const Path again = UnitTestTempPath("unittest_symbols2.ppmap");
+		EXPECT_TRUE(map.SaveSymbolMap(again));
+		std::string a, b;
+		EXPECT_TRUE(File::ReadBinaryFileToString(ppmap, &a));
+		EXPECT_TRUE(File::ReadBinaryFileToString(again, &b));
+		File::Delete(again);
+		EXPECT_TRUE(a == b);
+	}
+
+	// no$ files have no modules, only absolute addresses, so only loaded modules' functions are written.
+	{
+		std::string text;
+		EXPECT_TRUE(File::ReadTextFileToString(sym, &text));
+		EXPECT_TRUE(text.find("gone_func") == std::string::npos);
+
+		SymbolMap map;
+		map.AddModule("TEST", kModStart, kModSize);
+		EXPECT_TRUE(map.LoadNocashSym(sym));
+		EXPECT_EQ_INT((int)map.GetFunctionStart(kModStart + 0x110), (int)(kModStart + 0x100));
+		EXPECT_EQ_STR(map.GetLabelString(kModStart + 0x100), std::string("func"));
+		EXPECT_EQ_INT((int)map.GetFunctionStart(0x08A00000), 0x08A00000);
+		// Attached to the module they're in, so they move with it.
+		map.UnloadModule(kModStart, kModSize);
+		map.AddModule("TEST", kMovedStart, kModSize);
+		EXPECT_EQ_INT((int)map.GetFunctionStart(kMovedStart + 0x100), (int)(kMovedStart + 0x100));
+	}
+
+	File::Delete(ppmap);
+	File::Delete(sym);
+	return true;
+}
+
 // DenseHashMap/PrehashMap are open-addressed, linear-probing maps used in hot GPU paths - the
 // texture cache, the shader managers, the software renderer's sampler/drawpixel caches. They use
 // tombstones for removal, which is where the interesting failure modes live.
@@ -2372,10 +2647,14 @@ bool TestVFPUDot() {
 				toBits(a[0]), toBits(a[1]), toBits(a[2]), toBits(a[3]), toBits(b[0]), toBits(b[1]), toBits(b[2]), toBits(b[3]), actual, scalar, expected);
 			return false;
 		}
-		// vfpu_multi_dot on the last four a's as the matrix, each output against the reference.
+		// vfpu_multi_dot on the last four a's as the matrix, each output against the reference, at
+		// every term count.
 		memcpy(lastA[n & 3], a, sizeof(lastA[0]));
-		if ((n++ & 3) == 3 && !checkMulti(b, 2 + (int)(n % 3), (n & 4) != 0))
-			return false;
+		const bool transposed = (n++ & 1) != 0;
+		for (int terms = 1; terms <= 4; terms++) {
+			if (!checkMulti(b, terms, transposed))
+				return false;
+		}
 		return true;
 	};
 	return ForEachVFPUDotTestCase(check);
@@ -2994,6 +3273,317 @@ static bool TestAndroidContentURI() {
 	return true;
 }
 
+// The tests the storage test screen runs on a picked folder, here on a native one.
+static bool TestStorage() {
+	const Path root = UnitTestTempPath("unittest_storage");
+	File::DeleteDirRecursively(root);
+	EXPECT_TRUE(File::CreateFullPath(root));
+	const int failures = RunStorageTests(root, [](const StorageTestResult &result) {
+		if (!result.passed) {
+			printf("%s: %s\n", result.name.c_str(), result.detail.c_str());
+		}
+	});
+	File::DeleteDirRecursively(root);
+	EXPECT_EQ_INT(failures, 0);
+	return true;
+}
+
+static bool TestAndroidContentURIMore() {
+	static const char *provider = "content://com.android.externalstorage.documents";
+	// Not content URIs, or the wrong number of parts.
+	AndroidContentURI bad;
+	EXPECT_FALSE(bad.Parse("file:///sdcard/PSP"));
+	EXPECT_FALSE(bad.Parse("content://com.android.externalstorage.documents"));
+	EXPECT_FALSE(bad.Parse("content://com.android.externalstorage.documents/whatever/primary%3APSP"));
+	EXPECT_FALSE(bad.Parse("content://com.android.externalstorage.documents/tree/primary%3APSP/notdocument/primary%3APSP"));
+	// The file has to be in the tree.
+	EXPECT_FALSE(bad.Parse("content://com.android.externalstorage.documents/tree/primary%3APSP/document/primary%3AOther"));
+
+	// A bare tree URI, as the folder picker returns it.
+	AndroidContentURI tree(std::string(provider) + "/tree/primary%3AGames%2FPSP");
+	EXPECT_TRUE(tree.IsTreeURI());
+	EXPECT_EQ_STR(tree.Provider(), std::string("com.android.externalstorage.documents"));
+	EXPECT_EQ_STR(tree.RootPath(), std::string("primary:Games/PSP"));
+	EXPECT_EQ_STR(tree.FilePath(), std::string());
+	EXPECT_EQ_STR(tree.ToString(), std::string(provider) + "/tree/primary%3AGames%2FPSP");
+	EXPECT_FALSE(tree.CanNavigateUp());
+
+	// Into the tree, and back.
+	AndroidContentURI root = tree.WithRootFilePath("");
+	EXPECT_EQ_STR(root.FilePath(), std::string("primary:Games/PSP"));
+	EXPECT_FALSE(root.CanNavigateUp());
+	// The whole tree path after the volume, not the last folder. GetSysDirectory()'s PSP folder rule
+	// sees this, which is why picking Games/PSP gets Games/PSP/PSP.
+	EXPECT_EQ_STR(root.GetLastPart(), std::string("Games/PSP"));
+	AndroidContentURI save = tree.WithRootFilePath("SAVEDATA/ULUS10000");
+	EXPECT_EQ_STR(save.FilePath(), std::string("primary:Games/PSP/SAVEDATA/ULUS10000"));
+	EXPECT_EQ_STR(save.GetLastPart(), std::string("ULUS10000"));
+	EXPECT_TRUE(tree.TreeContains(save));
+	EXPECT_EQ_STR(root.WithComponent("SAVEDATA").WithComponent("ULUS10000").ToString(), save.ToString());
+	EXPECT_TRUE(save.NavigateUp());
+	EXPECT_TRUE(save.NavigateUp());
+	EXPECT_FALSE(save.NavigateUp());
+	EXPECT_EQ_STR(save.ToString(), root.ToString());
+
+	// Path computation stops at whole folder names.
+	std::string diff;
+	EXPECT_TRUE(root.ComputePathTo(tree.WithRootFilePath("SAVEDATA/x.bin"), diff));
+	EXPECT_EQ_STR(diff, std::string("SAVEDATA/x.bin"));
+	AndroidContentURI games(std::string(provider) + "/tree/primary%3AGames/document/primary%3AGames");
+	AndroidContentURI games2(std::string(provider) + "/tree/primary%3AGames/document/primary%3AGames2%2Fx");
+	EXPECT_FALSE(games.ComputePathTo(games2, diff));
+	// The root of a volume ends in the colon, there's no separator to skip.
+	AndroidContentURI volume(std::string(provider) + "/tree/primary%3A/document/primary%3A");
+	EXPECT_EQ_STR(volume.GetLastPart(), std::string("primary:"));
+	AndroidContentURI inVolume = volume.WithComponent("PSP");
+	EXPECT_EQ_STR(inVolume.FilePath(), std::string("primary:PSP"));
+	EXPECT_TRUE(volume.ComputePathTo(inVolume.WithComponent("SYSTEM"), diff));
+	EXPECT_EQ_STR(diff, std::string("PSP/SYSTEM"));
+
+	// Extensions.
+	AndroidContentURI iso = tree.WithRootFilePath("ISO/Game.v1.ISO");
+	EXPECT_EQ_STR(iso.GetFileExtension(), std::string(".iso"));
+	EXPECT_EQ_STR(tree.WithRootFilePath("v1.2/Game").GetFileExtension(), std::string());
+	EXPECT_EQ_STR(iso.WithExtraExtension(".bak").GetLastPart(), std::string("Game.v1.ISO.bak"));
+	EXPECT_EQ_STR(iso.WithReplacedExtension(".cso").GetLastPart(), std::string("Game.v1.cso"));
+	AndroidContentURI replaced;
+	EXPECT_TRUE(iso.WithReplacedExtension(".iso", ".chd", &replaced));
+	EXPECT_EQ_STR(replaced.GetLastPart(), std::string("Game.v1.chd"));
+	EXPECT_FALSE(iso.WithReplacedExtension(".cso", ".chd", &replaced));
+
+	// Characters that need escaping survive a round trip.
+	AndroidContentURI odd = tree.WithRootFilePath("100% #1 & ä");
+	AndroidContentURI reparsed(odd.ToString());
+	EXPECT_EQ_STR(reparsed.FilePath(), std::string("primary:Games/PSP/100% #1 & ä"));
+	EXPECT_EQ_STR(reparsed.GetLastPart(), std::string("100% #1 & ä"));
+	EXPECT_EQ_STR(reparsed.ToVisualString(), reparsed.FilePath());
+	return true;
+}
+
+static bool TestPathMore() {
+	// Components of a POSIX-style path.
+	const Path p("/storage/emulated/0/PSP/GAME/game.ISO");
+	EXPECT_EQ_INT((int)p.Type(), (int)PathType::NATIVE);
+	EXPECT_TRUE(p.IsAbsolute());
+	EXPECT_EQ_STR(p.GetFilename(), std::string("game.ISO"));
+	EXPECT_EQ_STR(p.GetFileExtension(), std::string(".iso"));
+	EXPECT_EQ_STR(p.GetDirectory(), std::string("/storage/emulated/0/PSP/GAME"));
+	EXPECT_EQ_STR(p.WithReplacedExtension(".cso").ToString(), std::string("/storage/emulated/0/PSP/GAME/game.cso"));
+	EXPECT_EQ_STR(Path("/file").GetDirectory(), std::string("/"));
+	EXPECT_EQ_STR(Path("relative").GetDirectory(), std::string("relative"));
+	EXPECT_FALSE(Path("relative/dir").IsAbsolute());
+	EXPECT_EQ_STR(Path(".hidden").GetFileExtension(), std::string(".hidden"));
+
+	// The root, and navigating up to it.
+	EXPECT_TRUE(Path("/").IsRoot());
+	EXPECT_FALSE(Path("/").CanNavigateUp());
+	EXPECT_FALSE(Path().CanNavigateUp());
+	EXPECT_EQ_STR(Path("/a").NavigateUp().ToString(), std::string("/"));
+	EXPECT_EQ_STR((Path("/") / "a").ToString(), std::string("/a"));
+	EXPECT_EQ_STR(Path("/a/b").GetRootVolume().ToString(), std::string("/"));
+
+	// Joining.
+	Path joined("/a");
+	joined /= "b";
+	joined /= "c/";
+	EXPECT_EQ_STR(joined.ToString(), std::string("/a/b/c"));
+	EXPECT_EQ_STR((Path("/a") / "").ToString(), std::string("/a"));
+
+	// Empty.
+	EXPECT_TRUE(Path().empty());
+	EXPECT_TRUE(Path("").empty());
+	EXPECT_EQ_INT((int)Path("").Type(), (int)PathType::UNDEFINED);
+	Path cleared("/a");
+	cleared.clear();
+	EXPECT_TRUE(cleared.empty());
+	EXPECT_TRUE(cleared == Path());
+
+	// Prefixes. StartsWith is a plain string prefix, ComputePathTo stops at whole folder names.
+	EXPECT_TRUE(Path("/a/b/c").StartsWith(Path("/a/b")));
+	EXPECT_TRUE(Path("/a/b").StartsWith(Path()));
+	EXPECT_TRUE(Path("/a/bc").StartsWith(Path("/a/b")));
+	EXPECT_TRUE(Path("/a/b/c").StartsWithGlobalAndNotEqual(Path("/a/b")));
+	EXPECT_FALSE(Path("/a/b").StartsWithGlobalAndNotEqual(Path("/a/b")));
+	std::string diff;
+	EXPECT_FALSE(Path("/a/b").ComputePathTo(Path("/a/bcd"), diff));
+	EXPECT_FALSE(Path("/a/b").ComputePathTo(Path("/x/y"), diff));
+	EXPECT_FALSE(Path("/a/b/c").ComputePathTo(Path("/a/b"), diff));
+	EXPECT_FALSE(Path().ComputePathTo(Path("/a/b"), diff));
+
+	EXPECT_TRUE(Path("/Games/PSP").FilePathContainsNoCase("games/psp"));
+	EXPECT_FALSE(Path("/Games/PSP").FilePathContainsNoCase("xbox"));
+
+	// Shown relative to a root, which on Windows also flips the slashes.
+#if PPSSPP_PLATFORM(WINDOWS)
+	EXPECT_EQ_STR(Path("C:/ms/PSP/GAME").ToVisualString("C:/ms/"), std::string("PSP\\GAME"));
+	EXPECT_EQ_STR(Path("C:/ms/PSP").ToVisualString(), std::string("C:\\ms\\PSP"));
+#else
+	EXPECT_EQ_STR(Path("/ms/PSP/GAME").ToVisualString("/ms/"), std::string("PSP/GAME"));
+	EXPECT_EQ_STR(Path("/other/PSP").ToVisualString("/ms/"), std::string("/other/PSP"));
+#endif
+
+	// HTTP paths (Remote ISO).
+	const Path http("http://192.168.1.2:8080/games/a.iso");
+	EXPECT_EQ_INT((int)http.Type(), (int)PathType::HTTP);
+	EXPECT_EQ_STR(http.GetFilename(), std::string("a.iso"));
+	EXPECT_EQ_STR(http.GetFileExtension(), std::string(".iso"));
+	EXPECT_TRUE(http.CanNavigateUp());
+	EXPECT_FALSE(Path("http://192.168.1.2:8080/").CanNavigateUp());
+	EXPECT_FALSE(Path("http://192.168.1.2:8080").CanNavigateUp());
+
+	// Ordering is by string, so a sorted list keeps folders together.
+	EXPECT_TRUE(Path("/a/b") < Path("/a/c"));
+	EXPECT_TRUE(Path("/b") > Path("/a/z"));
+	return true;
+}
+
+// A picked folder, the way the folder browser hands it back. docPath is like "primary:Games/PSP".
+static Path PickedTreeURI(std::string_view docPath) {
+	const std::string enc = UriEncode(docPath);
+	return Path("content://com.android.externalstorage.documents/tree/" + enc + "/document/" + enc);
+}
+
+static bool TestMemstickFolderCheck() {
+	using C = MemstickFolderCheck;
+	const Path none;
+
+	// Inside the current memory stick's PSP folder, case-insensitively.
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(PickedTreeURI("primary:Games/PSP/SAVEDATA"), PickedTreeURI("primary:Games")), (int)C::INSIDE_CURRENT);
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(PickedTreeURI("primary:games/psp/stuff"), PickedTreeURI("primary:Games")), (int)C::INSIDE_CURRENT);
+	// A folder named PSP is the PSP folder itself.
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(PickedTreeURI("primary:PSP/stuff"), PickedTreeURI("primary:PSP")), (int)C::INSIDE_CURRENT);
+	// Next to the PSP folder, or a name that only starts the same, is fine.
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(PickedTreeURI("primary:Games/ISOs"), PickedTreeURI("primary:Games")), (int)C::OK);
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(PickedTreeURI("primary:GamesX"), PickedTreeURI("primary:Games")), (int)C::OK);
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(PickedTreeURI("1234-ABCD:PSP"), PickedTreeURI("primary:PSP")), (int)C::OK);
+
+	// Inside some other memory stick, with no current one (a reinstall).
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(PickedTreeURI("primary:Stuff/PSP/SAVEDATA"), none), (int)C::INSIDE_OTHER);
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(PickedTreeURI("1234-ABCD:PSP/GAME/x"), none), (int)C::INSIDE_OTHER);
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(PickedTreeURI("primary:Stuff/PSP/Mine"), none), (int)C::OK);
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(PickedTreeURI("primary:PSP"), none), (int)C::OK);
+	// Folders only PSP data is called, below a PSP folder by any name.
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(PickedTreeURI("primary:MyPSP/SAVEDATA"), none), (int)C::INSIDE_OTHER);
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(PickedTreeURI("primary:MyPSP/ppsspp_state/x"), none), (int)C::INSIDE_OTHER);
+
+	// Native storage paths and content URIs are compared by location.
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(PickedTreeURI("primary:PSP/GAME"), Path("/storage/emulated/0")), (int)C::INSIDE_CURRENT);
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(Path("/storage/emulated/0"), PickedTreeURI("primary:PSP")), (int)C::SAME_PSP_FOLDER);
+	// Other names for internal storage, typed in on old versions.
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(PickedTreeURI("primary:"), Path("/mnt/sdcard")), (int)C::SAME_PSP_FOLDER);
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(PickedTreeURI("primary:PSP"), Path("/storage/self/primary/PSP")), (int)C::SAME_PSP_FOLDER);
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(PickedTreeURI("1234-ABCD:Mine/PSP/TEXTURES"), Path("/storage/1234-ABCD/Mine")), (int)C::INSIDE_CURRENT);
+
+	// The current memory stick is inside the new one's PSP folder: switching is fine, moving isn't.
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(PickedTreeURI("primary:Games"), PickedTreeURI("primary:Games/PSP/Weird")), (int)C::CONTAINS_CURRENT);
+
+	// Native paths: a memory stick in use among the parents is found on disk, whatever the folder names.
+	const Path root = UnitTestTempPath("unittest_memstick_check");
+	File::DeleteDirRecursively(root);
+	EXPECT_TRUE(File::CreateFullPath(root / "ms/PSP/SAVEDATA"));
+	EXPECT_TRUE(File::CreateFullPath(root / "ms/PSP/Mine/deeper"));
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(root / "ms/PSP/Mine/deeper", none), (int)C::INSIDE_OTHER);
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(root / "ms/PSP", none), (int)C::OK);
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(root / "ms", none), (int)C::OK);
+	EXPECT_TRUE(FolderSeemsToBeUsed(root / "ms"));
+	EXPECT_TRUE(FolderSeemsToBeUsed(root / "ms/PSP"));
+	EXPECT_FALSE(FolderSeemsToBeUsed(root / "ms/PSP/Mine"));
+
+	// A PSP folder by another name: refused itself (the data would go into a new PSP folder inside), and so
+	// is anything in it.
+	EXPECT_TRUE(File::CreateFullPath(root / "renamed/SAVEDATA"));
+	EXPECT_TRUE(File::CreateFullPath(root / "renamed/SYSTEM"));
+	EXPECT_TRUE(File::CreateFullPath(root / "renamed/Mine"));
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(root / "renamed", none), (int)C::LOOKS_LIKE_PSP_FOLDER);
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(root / "renamed/Mine", none), (int)C::INSIDE_OTHER);
+	// Its parent is fine, if it's named PSP.
+	EXPECT_TRUE(File::Rename(root / "renamed", root / "PSP"));
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(root / "PSP", none), (int)C::OK);
+	// A SAVEDATA alone doesn't make a PSP folder.
+	EXPECT_TRUE(File::CreateFullPath(root / "other/SAVEDATA"));
+	EXPECT_TRUE(File::CreateFullPath(root / "other/Mine"));
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(root / "other", none), (int)C::OK);
+	EXPECT_EQ_INT((int)CheckNewMemstickFolder(root / "other/Mine", none), (int)C::OK);
+	File::DeleteDirRecursively(root);
+	return true;
+}
+
+static bool TestMemstickMove() {
+	const Path root = UnitTestTempPath("unittest_memstick_move");
+	File::DeleteDirRecursively(root);
+	const Path src = root / "old";
+	const Path dest = root / "new";
+	EXPECT_TRUE(File::CreateFullPath(src / "PSP/SAVEDATA/GAME1"));
+	EXPECT_TRUE(File::CreateFullPath(src / "PSP/SYSTEM"));
+	EXPECT_TRUE(File::WriteStringToFile(true, "save", src / "PSP/SAVEDATA/GAME1/DATA.BIN"));
+	EXPECT_TRUE(File::WriteStringToFile(true, "ini", src / "PSP/SYSTEM/ppsspp.ini"));
+	// A non-empty SAVEDATA already there can't be renamed over, which forces the copy path.
+	EXPECT_TRUE(File::CreateFullPath(dest / "PSP/SAVEDATA/GAME2"));
+	EXPECT_TRUE(File::WriteStringToFile(true, "other", dest / "PSP/SAVEDATA/GAME2/DATA.BIN"));
+
+	MoveProgressReporter progress;
+	bool committed = false;
+	MoveResult *result = MoveDirectoryContentsSafe(src, dest, progress, [&]() {
+		// The originals are still there when the new folder gets saved.
+		committed = File::Exists(src / "PSP/SAVEDATA/GAME1/DATA.BIN");
+		return true;
+	});
+	const bool success = result && result->success;
+	delete result;
+	EXPECT_TRUE(success);
+	EXPECT_TRUE(committed);
+	EXPECT_TRUE(File::Exists(dest / "PSP/SAVEDATA/GAME1/DATA.BIN"));
+	EXPECT_TRUE(File::Exists(dest / "PSP/SAVEDATA/GAME2/DATA.BIN"));
+	EXPECT_TRUE(File::Exists(dest / "PSP/SYSTEM/ppsspp.ini"));
+	// Moved, not copied.
+	EXPECT_FALSE(File::Exists(src / "PSP/SAVEDATA/GAME1/DATA.BIN"));
+	EXPECT_FALSE(File::Exists(src / "PSP/SAVEDATA"));
+	EXPECT_FALSE(File::Exists(src / "PSP/SYSTEM"));
+
+	// Into its own PSP folder: refused, and nothing touched.
+	result = MoveDirectoryContentsSafe(dest, dest / "PSP/SAVEDATA", progress);
+	const bool refused = result && !result->success;
+	delete result;
+	EXPECT_TRUE(refused);
+	EXPECT_TRUE(File::Exists(dest / "PSP/SAVEDATA/GAME1/DATA.BIN"));
+
+	// A move that fails after part of it was renamed, and part copied, puts everything back.
+	File::DeleteDirRecursively(root);
+	EXPECT_TRUE(File::CreateFullPath(src / "PSP/AAA"));
+	EXPECT_TRUE(File::CreateFullPath(src / "PSP/SAVEDATA/GAME1"));
+	EXPECT_TRUE(File::WriteStringToFile(true, "a", src / "PSP/AAA/A.BIN"));
+	EXPECT_TRUE(File::WriteStringToFile(true, "save", src / "PSP/SAVEDATA/GAME1/DATA.BIN"));
+	EXPECT_TRUE(File::CreateFullPath(dest / "PSP/SAVEDATA/GAME2"));
+	EXPECT_TRUE(File::WriteStringToFile(true, "other", dest / "PSP/SAVEDATA/GAME2/DATA.BIN"));
+	result = MoveDirectoryContentsSafe(src, dest, progress, []() { return false; });
+	const bool undone = result && !result->success && !result->partlyMoved;
+	delete result;
+	EXPECT_TRUE(undone);
+	EXPECT_TRUE(File::Exists(src / "PSP/AAA/A.BIN"));
+	EXPECT_TRUE(File::Exists(src / "PSP/SAVEDATA/GAME1/DATA.BIN"));
+	EXPECT_FALSE(File::Exists(dest / "PSP/AAA"));
+	EXPECT_FALSE(File::Exists(dest / "PSP/SAVEDATA/GAME1"));
+	EXPECT_TRUE(File::Exists(dest / "PSP/SAVEDATA/GAME2/DATA.BIN"));
+
+	File::DeleteDirRecursively(root);
+
+	// memstick_dir.txt is replaced, with nothing left beside it.
+	const Path oldInternal = g_Config.internalDataDirectory;
+	g_Config.internalDataDirectory = UnitTestTempPath("unittest_memstick_dirfile");
+	File::DeleteDirRecursively(g_Config.internalDataDirectory);
+	EXPECT_TRUE(File::CreateFullPath(g_Config.internalDataDirectory));
+	const Path dirFile = g_Config.internalDataDirectory / "memstick_dir.txt";
+	std::string contents;
+	bool dirFileOK = WriteMemstickDirFile(Path("/first/folder")) && WriteMemstickDirFile(Path("/second")) && File::ReadTextFileToString(dirFile, &contents);
+	const bool tempLeft = File::Exists(g_Config.internalDataDirectory / "memstick_dir.txt.tmp");
+	File::DeleteDirRecursively(g_Config.internalDataDirectory);
+	g_Config.internalDataDirectory = oldInternal;
+	EXPECT_TRUE(dirFileOK);
+	EXPECT_EQ_STR(contents, std::string("/second"));
+	EXPECT_FALSE(tempLeft);
+	return true;
+}
+
 class UnitTestWordWrapper : public WordWrapper {
 public:
 	UnitTestWordWrapper(std::string_view str, float maxW, int flags)
@@ -3024,9 +3614,33 @@ protected:
 	}
 };
 
+// Leaves trailing spaces out of the width, like DirectWrite.
+class TrimmingUnitTestWordWrapper : public UnitTestWordWrapper {
+public:
+	using UnitTestWordWrapper::UnitTestWordWrapper;
+
+protected:
+	float MeasureWidth(std::string_view str) override {
+		while (!str.empty() && str.back() == ' ') {
+			str.remove_suffix(1);
+		}
+		return UnitTestWordWrapper::MeasureWidth(str);
+	}
+};
+
 #define EXPECT_WORDWRAP_EQ_STR(a, l, f, b) if (UnitTestWordWrapper(a, l, f).Wrapped() != b) { printf("%s: Test Fail (%d, %s)\n%s\nvs\n%s\n", __FUNCTION__, l, #f, UnitTestWordWrapper(a, l, f).Wrapped().c_str(), std::string(b).c_str()); return false; }
 
 static bool TestWrapText() {
+	// The space before "cde" must count even if the measurer drops trailing spaces, and the
+	// hard newline must not add an empty line.
+	{
+		const std::string wrapped = TrimmingUnitTestWordWrapper("ab cde\nf", 10, FLAG_WRAP_TEXT).Wrapped();
+		if (wrapped != "ab \ncde\nf") {
+			printf("%s: Test Fail (trimming measurer)\n%s\n", __FUNCTION__, wrapped.c_str());
+			return false;
+		}
+	}
+
 	// If there's enough space, it shouldn't wrap.  This is exactly enough.
 	EXPECT_WORDWRAP_EQ_STR("Hello", 10, 0, "Hello");
 	EXPECT_WORDWRAP_EQ_STR("Hello", 10, FLAG_WRAP_TEXT, "Hello");
@@ -3258,6 +3872,48 @@ bool TestComboSuppression() {
 	return true;
 }
 
+// Saved mappings to axes a platform used to send by mistake load as the right ones. See #21871.
+bool TestLegacyAxisRemap() {
+	using KeyMap::MultiInputMapping;
+
+	const InputMapping oldRightX(DEVICE_ID_PAD_0, JOYSTICK_AXIS_PRESSURE, -1);
+	const InputMapping oldTrigger(DEVICE_ID_PAD_0, JOYSTICK_AXIS_TOUCH_MINOR, +1);
+	const InputMapping otherDevice(DEVICE_ID_PAD_1, JOYSTICK_AXIS_PRESSURE, -1);
+	const InputMapping button(DEVICE_ID_PAD_0, NKCODE_BUTTON_1);
+
+	IniFile ini;
+	std::istringstream stream("[ControlMapping]\n"
+		"RightAn.Left = " + oldRightX.ToConfigString() + "," + otherDevice.ToConfigString() + "\n"
+		"Pause = " + button.ToConfigString() + ":" + oldTrigger.ToConfigString() + "\n");
+	EXPECT_TRUE(ini.Load(stream));
+
+	static const KeyMap::AxisRemap remaps[] = {
+		{ JOYSTICK_AXIS_PRESSURE, JOYSTICK_AXIS_Z },
+		{ JOYSTICK_AXIS_TOUCH_MINOR, JOYSTICK_AXIS_RTRIGGER },
+	};
+	KeyMap::SetLegacyAxisRemap(DEVICE_ID_PAD_0, remaps, ARRAY_SIZE(remaps));
+	KeyMap::LoadFromIni(ini);
+	KeyMap::SetLegacyAxisRemap(DEVICE_ID_DEFAULT, nullptr, 0);
+
+	std::vector<MultiInputMapping> mappings;
+	KeyMap::InputMappingsFromPspButton(VIRTKEY_AXIS_RIGHT_X_MIN, &mappings, false);
+	EXPECT_EQ_INT((int)mappings.size(), 2);
+	EXPECT_TRUE(mappings[0] == MultiInputMapping(InputMapping(DEVICE_ID_PAD_0, JOYSTICK_AXIS_Z, -1)));
+	// Only the given device is remapped.
+	EXPECT_TRUE(mappings[1] == MultiInputMapping(otherDevice));
+
+	// Each part of a combo is remapped, and buttons are left alone.
+	MultiInputMapping combo(button);
+	combo.mappings.push_back(InputMapping(DEVICE_ID_PAD_0, JOYSTICK_AXIS_RTRIGGER, +1));
+	mappings.clear();
+	KeyMap::InputMappingsFromPspButton(VIRTKEY_PAUSE, &mappings, false);
+	EXPECT_EQ_INT((int)mappings.size(), 1);
+	EXPECT_TRUE(mappings[0] == combo);
+
+	KeyMap::ClearAllMappings();
+	return true;
+}
+
 bool TestEscapeMenuString() {
 	char c;
 	std::string temp = UnescapeMenuString("&File", &c);
@@ -3482,6 +4138,27 @@ bool TestConfigSettings() {
 	EXPECT_TRUE(Config::RestoreSettingToDefault(&g_Config.displayLayoutPortrait.fDisplayOffsetY));
 	EXPECT_EQ_FLOAT(g_Config.displayLayoutPortrait.fDisplayOffsetY, 0.25f);
 	g_Config.displayLayoutPortrait.fDisplayOffsetY = oldOffsetY;
+
+	// AnalogGesture used to be a bool, enabling the left stick.
+	GestureControlConfig &zone = g_Config.gestureControls[1];
+	const int oldAnalogGesture = zone.iAnalogGesture;
+	const ConfigSettingRef *gestureRef = Config::FindSetting(&zone.iAnalogGesture);
+	EXPECT_TRUE(gestureRef != nullptr);
+	Section section("GestureControls.Right");
+	section.Set("AnalogGesture", "True");
+	EXPECT_TRUE(gestureRef->setting->ReadFromIniSection(&zone, &section, true));
+	EXPECT_EQ_INT(zone.iAnalogGesture, (int)AnalogGestureStick::LEFT);
+	section.Set("AnalogGesture", "False");
+	EXPECT_TRUE(gestureRef->setting->ReadFromIniSection(&zone, &section, true));
+	EXPECT_EQ_INT(zone.iAnalogGesture, (int)AnalogGestureStick::OFF);
+	section.Set("AnalogGesture", "2");
+	EXPECT_TRUE(gestureRef->setting->ReadFromIniSection(&zone, &section, true));
+	EXPECT_EQ_INT(zone.iAnalogGesture, (int)AnalogGestureStick::RIGHT);
+	gestureRef->setting->WriteToIniSection(&zone, &section);
+	std::string written;
+	EXPECT_TRUE(section.Get("AnalogGesture", &written));
+	EXPECT_EQ_STR(written, std::string("2"));
+	zone.iAnalogGesture = oldAnalogGesture;
 	return true;
 }
 
@@ -3615,6 +4292,26 @@ bool TestUmdDiscType() {
 	EXPECT_EQ_INT(detect({ { "PSP_GAME/SYSDIR/EBOOT.BIN", "x" } }), G);
 	EXPECT_EQ_INT(detect({ { "PSP_GAME/SYSDIR/BOOT.BIN", "x" } }), G);
 	EXPECT_EQ_INT(detect({ { "README.TXT", "x" } }), 0);
+
+	File::DeleteDirRecursively(root);
+	return true;
+}
+
+bool TestDirectoryFileSystemRemove() {
+	const Path root = UnitTestTempPath("unittest_dirfs_remove");
+	File::DeleteDirRecursively(root);
+	File::CreateFullPath(root / "Dir");
+	File::WriteStringToFile(false, "x", root / "Dir/File.bin");
+
+	EXPECT_FALSE(File::Delete(root / "Dir/missing.bin", true));
+
+	SequentialHandleAllocator handles;
+	DirectoryFileSystem fs(&handles, root);
+	EXPECT_FALSE(fs.RemoveFile("/Dir/missing.bin"));
+	// The PSP's file systems ignore case, so on a case-sensitive host this has to find the file.
+	EXPECT_TRUE(fs.RemoveFile("/dir/FILE.BIN"));
+	EXPECT_FALSE(File::Exists(root / "Dir/File.bin"));
+	EXPECT_FALSE(fs.RemoveFile("/dir/FILE.BIN"));
 
 	File::DeleteDirRecursively(root);
 	return true;
@@ -3967,6 +4664,8 @@ bool TestLibrashaderSourceScan();
 bool TestZipSlip();
 bool TestPS1Eboot();
 bool TestLzrc();
+bool TestKirkEcdsa();
+bool TestKirkEcdsaBench();
 bool TestCwCheat();
 bool TestMpegCsc();
 bool TestSplineTessellation();
@@ -4163,6 +4862,135 @@ bool TestTextDrawerCache() {
 	return true;
 }
 
+// Makes our fonts readable through g_VFS, which the drawers load them from. Returns true if it registered
+// something, to undo with g_VFS.Clear().
+static bool RegisterFontAssets() {
+	if (g_VFS.Exists("Roboto_Condensed-Regular.ttf")) {
+		return false;
+	}
+	Path candidates[] = {
+		Path("assets"),
+		Path("../assets"),
+		File::GetExeDirectory() / "assets",
+		File::GetExeDirectory() / "../assets",
+	};
+	for (const auto &cand : candidates) {
+		if (File::Exists(cand / "Roboto_Condensed-Regular.ttf")) {
+			g_VFS.Register("", new DirectoryReader(cand));
+			return true;
+		}
+	}
+	return false;
+}
+
+bool TestTextDrawerSDL() {
+#if defined(HAVE_TEXT_DRAWER_SDL)
+	const bool registeredAssets = RegisterFontAssets();
+
+	TextDrawerSDL drawer(nullptr);
+	EXPECT_TRUE(drawer.SupportsColorEmoji());
+
+	const FontStyle font(FontFamily::SansSerif, 20, FontStyleFlags::Default);
+	float w = 0, h = 0;
+	std::string testStr = "Test \xF0\x9F\x90\x9B\xF0\x9F\x90\x9C\xF0\x9F\xA4\x94"; // 🐛🐜🤔
+	float textW = 0, textH = 0;
+	drawer.MeasureString(font, 1.0f, 1.0f, "Test", &textW, &textH);
+	drawer.MeasureString(font, 1.0f, 1.0f, testStr, &w, &h);
+	EXPECT_TRUE(w > 0.0f);
+	EXPECT_TRUE(h > 0.0f);
+	// Height of string with emoji must match the font character height, not inflated by oversized fallback font.
+	EXPECT_TRUE(h <= textH * 1.5f);
+
+	std::vector<uint8_t> bitmapData;
+	TextStringEntry entry(0);
+	bool success = drawer.DrawStringBitmapRect(font, 1.0f, bitmapData, entry, Draw::DataFormat::R8G8B8A8_UNORM, testStr, Bounds(0, 0, w, h), 0, true);
+	EXPECT_TRUE(success);
+	EXPECT_TRUE(!bitmapData.empty());
+	EXPECT_TRUE(entry.bmWidth > 0);
+	EXPECT_TRUE(entry.bmHeight > 0);
+	EXPECT_TRUE((float)entry.bmHeight <= textH * 1.5f);
+
+	if (registeredAssets) {
+		g_VFS.Clear();
+	}
+#endif
+	return true;
+}
+
+// Draws a two-line string whose first line is much shorter than its second, and checks where the first
+// line starts.
+static bool CheckTextDrawerAlignment(TextDrawer &drawer) {
+	drawer.SetForcedDPIScale(1.0f);
+	const FontStyle font(FontFamily::SansSerif, 20, FontStyleFlags::Default);
+
+	// Where the first line's leftmost coverage is, as a fraction of the text width.
+	auto firstLineStart = [&](std::string_view str, int align, float *start) {
+		std::vector<uint8_t> bitmap;
+		TextStringEntry entry(0);
+		if (!drawer.DrawStringBitmapRect(font, 1.0f, bitmap, entry, Draw::DataFormat::R8_UNORM, str, Bounds(0, 0, 1000.0f, 1000.0f), align, false)) {
+			return false;
+		}
+		if (entry.width <= 0 || (int)bitmap.size() < entry.bmWidth * entry.bmHeight) {
+			return false;
+		}
+		int minX = entry.bmWidth;
+		for (int y = 0; y < entry.height / 2; y++) {
+			for (int x = 0; x < minX; x++) {
+				if (bitmap[y * entry.bmWidth + x] > 0x40) {
+					minX = x;
+					break;
+				}
+			}
+		}
+		*start = (float)minX / (float)entry.width;
+		return true;
+	};
+
+	float start = 0.0f;
+	// Right-aligned first: DirectWrite used to keep that alignment for the next left-aligned string.
+	EXPECT_TRUE(firstLineStart("i\nWWWWWWWWWW", ALIGN_RIGHT, &start));
+	EXPECT_TRUE(start > 0.7f);
+	EXPECT_TRUE(firstLineStart("l\nWWWWWWWWWW", ALIGN_LEFT, &start));
+	EXPECT_TRUE(start < 0.2f);
+	EXPECT_TRUE(firstLineStart("i\nWWWWWWWWWW", ALIGN_HCENTER, &start));
+	EXPECT_TRUE(start > 0.3f && start < 0.6f);
+	return true;
+}
+
+bool TestTextDrawerAlignment() {
+	const bool registeredAssets = RegisterFontAssets();
+	bool success = true;
+#if defined(_WIN32) && !PPSSPP_PLATFORM(UWP)
+	{
+		TextDrawerWin32 gdi(nullptr);
+		if (!CheckTextDrawerAlignment(gdi)) {
+			printf("GDI text drawer failed\n");
+			success = false;
+		}
+		// Create() picks DirectWrite on Windows 10 and later. Its header doesn't compile after the
+		// lean Windows headers this file has already included.
+		std::unique_ptr<TextDrawer> directWrite(TextDrawer::Create(nullptr));
+		if (directWrite && !CheckTextDrawerAlignment(*directWrite)) {
+			printf("DirectWrite text drawer failed\n");
+			success = false;
+		}
+	}
+#endif
+#if defined(HAVE_TEXT_DRAWER_SDL)
+	{
+		TextDrawerSDL sdl(nullptr);
+		if (!CheckTextDrawerAlignment(sdl)) {
+			printf("SDL text drawer failed\n");
+			success = false;
+		}
+	}
+#endif
+	if (registeredAssets) {
+		g_VFS.Clear();
+	}
+	return success;
+}
+
 // Tab/Shift+Tab focus navigation walks the view hierarchy in declaration order rather than by
 // geometry, so what it does is entirely determined by CollectTabOrder - which is worth pinning
 // down, since the interesting cases (nesting, hidden tabs, disabled items) are all structural.
@@ -4178,6 +5006,7 @@ bool TestUITabOrder() {
 	// Nested groups are flattened in place, in order.
 	LinearLayout *inner = root.Add(new LinearLayout(ORIENT_HORIZONTAL));
 	Choice *b = inner->Add(new Choice("b"));
+	// Disabled items are stops too, they just can't be activated.
 	Choice *disabled = inner->Add(new Choice("disabled"));
 	disabled->SetEnabled(false);
 
@@ -4194,23 +5023,26 @@ bool TestUITabOrder() {
 
 	std::vector<View *> order;
 	root.CollectTabOrder(&order);
-	EXPECT_EQ_INT((int)order.size(), 3);
+	EXPECT_EQ_INT((int)order.size(), 4);
 	EXPECT_TRUE(order[0] == a);
 	EXPECT_TRUE(order[1] == b);
-	EXPECT_TRUE(order[2] == c);
+	EXPECT_TRUE(order[2] == disabled);
+	EXPECT_TRUE(order[3] == c);
 
 	// Tab walks forwards and wraps at the end, Shift+Tab does the reverse.
 	EXPECT_TRUE(FindTabOrderNeighbor(&root, a, FocusMove::NEXT) == b);
-	EXPECT_TRUE(FindTabOrderNeighbor(&root, b, FocusMove::NEXT) == c);
+	EXPECT_TRUE(FindTabOrderNeighbor(&root, b, FocusMove::NEXT) == disabled);
+	EXPECT_TRUE(FindTabOrderNeighbor(&root, disabled, FocusMove::NEXT) == c);
 	EXPECT_TRUE(FindTabOrderNeighbor(&root, c, FocusMove::NEXT) == a);
-	EXPECT_TRUE(FindTabOrderNeighbor(&root, c, FocusMove::PREV) == b);
+	EXPECT_TRUE(FindTabOrderNeighbor(&root, c, FocusMove::PREV) == disabled);
+	EXPECT_TRUE(FindTabOrderNeighbor(&root, disabled, FocusMove::PREV) == b);
 	EXPECT_TRUE(FindTabOrderNeighbor(&root, b, FocusMove::PREV) == a);
 	EXPECT_TRUE(FindTabOrderNeighbor(&root, a, FocusMove::PREV) == c);
 
 	// A view that has gone away (or was never a stop) doesn't stall navigation - it starts
 	// from whichever end we're heading towards.
-	EXPECT_TRUE(FindTabOrderNeighbor(&root, disabled, FocusMove::NEXT) == a);
-	EXPECT_TRUE(FindTabOrderNeighbor(&root, disabled, FocusMove::PREV) == c);
+	EXPECT_TRUE(FindTabOrderNeighbor(&root, invisible, FocusMove::NEXT) == a);
+	EXPECT_TRUE(FindTabOrderNeighbor(&root, invisible, FocusMove::PREV) == c);
 	EXPECT_TRUE(FindTabOrderNeighbor(&root, nullptr, FocusMove::NEXT) == a);
 
 	// With a single stop, both directions land back on it, and with none there's nothing to do.
@@ -4222,6 +5054,42 @@ bool TestUITabOrder() {
 	LinearLayout empty(ORIENT_VERTICAL);
 	empty.Add(new TextView("just a label"));
 	EXPECT_TRUE(FindTabOrderNeighbor(&empty, nullptr, FocusMove::NEXT) == nullptr);
+
+	// A focused disabled item ignores the accept key, an enabled one clicks.
+	{
+		const std::vector<InputMapping> oldConfirm = confirmKeys;
+		const std::vector<InputMapping> oldCancel = cancelKeys;
+		SetConfirmCancelKeys({ InputMapping(DEVICE_ID_KEYBOARD, NKCODE_ENTER) }, { InputMapping(DEVICE_ID_KEYBOARD, NKCODE_ESCAPE) });
+
+		LinearLayout keyRoot(ORIENT_VERTICAL);
+		Choice *enabledChoice = keyRoot.Add(new Choice("enabled"));
+		Choice *disabledChoice = keyRoot.Add(new Choice("disabled"));
+		disabledChoice->SetEnabled(false);
+		int enabledClicks = 0;
+		int disabledClicks = 0;
+		enabledChoice->OnClick.Add([&](EventParams &) { enabledClicks++; });
+		disabledChoice->OnClick.Add([&](EventParams &) { disabledClicks++; });
+
+		auto press = [&](View *focus) {
+			SetFocusedView(focus, FocusFlags::CAUSE_OTHER);
+			KeyInput key{};
+			key.deviceId = DEVICE_ID_KEYBOARD;
+			key.keyCode = NKCODE_ENTER;
+			key.flags = KeyInputFlags::DOWN;
+			keyRoot.Key(key);
+			key.flags = KeyInputFlags::UP;
+			keyRoot.Key(key);
+		};
+		press(disabledChoice);
+		press(enabledChoice);
+		// Clicks are queued.
+		DispatchEvents();
+		SetFocusedView(nullptr, FocusFlags::CAUSE_OTHER);
+		SetConfirmCancelKeys(oldConfirm, oldCancel);
+
+		EXPECT_EQ_INT(disabledClicks, 0);
+		EXPECT_EQ_INT(enabledClicks, 1);
+	}
 
 	return true;
 }
@@ -4301,16 +5169,156 @@ bool TestUIFocusNavigation() {
 		// Things that can't take focus are passed over, also inside nested groups.
 		LinearLayout root(ORIENT_VERTICAL);
 		Choice *origin = add(&root, 0, 0, 100, 50);
-		Choice *disabled = add(&root, 0, 60, 100, 50);
-		disabled->SetEnabled(false);
 		LinearLayout *inner = root.Add(new LinearLayout(ORIENT_VERTICAL));
-		Choice *hidden = add(inner, 0, 120, 100, 50);
+		Choice *hidden = add(inner, 0, 60, 100, 50);
 		hidden->SetVisibility(V_INVISIBLE);
-		Choice *last = add(inner, 0, 180, 100, 50);
+		Choice *last = add(inner, 0, 120, 100, 50);
 		EXPECT_TRUE(move(&root, origin, FocusMove::DOWN) == last);
 		EXPECT_TRUE(move(&root, last, FocusMove::UP) == origin);
 	}
 
+	{
+		// Disabled items can take focus (they ignore activation instead).
+		LinearLayout root(ORIENT_VERTICAL);
+		Choice *origin = add(&root, 0, 0, 100, 50);
+		Choice *disabled = add(&root, 0, 60, 100, 50);
+		disabled->SetEnabled(false);
+		EXPECT_TRUE(move(&root, origin, FocusMove::DOWN) == disabled);
+		EXPECT_TRUE(move(&root, disabled, FocusMove::UP) == origin);
+	}
+
+	return true;
+}
+
+// Spacers with fixed sizes, so measuring needs nothing from the context.
+bool TestUIFlowLayout() {
+	using namespace UI;
+
+	UIContext dc;
+	auto add = [](FlowLayout *parent, float w, float h, LinearLayoutParams *lp = nullptr) {
+		if (!lp) {
+			lp = new LinearLayoutParams(w, h);
+		}
+		return parent->Add(new Spacer(lp));
+	};
+	auto expectBounds = [](const View *view, float x, float y, float w, float h) {
+		const Bounds &b = view->GetBounds();
+		return b.x == x && b.y == y && b.w == w && b.h == h;
+	};
+
+	{
+		// Wraps at the width left inside the padding, and the padding goes around the rows.
+		FlowLayout root(new LayoutParams(WRAP_CONTENT, WRAP_CONTENT));
+		root.SetPadding(Margins(10, 5, 20, 15));
+		root.SetSpacing(10.0f);
+		root.SetRowSpacing(4.0f);
+		Spacer *a = add(&root, 80, 30);
+		Spacer *b = add(&root, 80, 30);
+		Spacer *c = add(&root, 80, 30);
+		root.Measure(dc, MeasureSpec(AT_MOST, 200.0f), MeasureSpec(UNSPECIFIED, 0.0f));
+		EXPECT_EQ_FLOAT(root.GetMeasuredWidth(), 200.0f);
+		EXPECT_EQ_FLOAT(root.GetMeasuredHeight(), 84.0f);
+		root.SetBounds(Bounds(0, 0, 200, 84));
+		root.Layout();
+		EXPECT_TRUE(expectBounds(a, 10, 5, 80, 30));
+		EXPECT_TRUE(expectBounds(b, 100, 5, 80, 30));
+		EXPECT_TRUE(expectBounds(c, 10, 39, 80, 30));
+	}
+
+	{
+		// A weighted child takes what's left of its row, and children's margins count.
+		FlowLayout root(new LayoutParams(FILL_PARENT, WRAP_CONTENT));
+		root.SetSpacing(0.0f);
+		Spacer *a = add(&root, 0, 0, new LinearLayoutParams(100, 20, Margins(5)));
+		Spacer *b = add(&root, 0, 0, new LinearLayoutParams(50, 20, 1.0f));
+		root.Measure(dc, MeasureSpec(EXACTLY, 300.0f), MeasureSpec(UNSPECIFIED, 0.0f));
+		EXPECT_EQ_FLOAT(root.GetMeasuredHeight(), 30.0f);
+		root.SetBounds(Bounds(0, 0, 300, 30));
+		root.Layout();
+		EXPECT_TRUE(expectBounds(a, 5, 5, 100, 20));
+		EXPECT_TRUE(expectBounds(b, 110, 0, 190, 20));
+	}
+
+	{
+		// Row gravity places a row with space left over, inside the padding.
+		FlowLayout root(new LayoutParams(FILL_PARENT, WRAP_CONTENT));
+		root.SetPadding(Margins(10, 0));
+		root.SetSpacing(10.0f);
+		root.SetRowGravity(Gravity::G_RIGHT);
+		Spacer *a = add(&root, 100, 20);
+		Spacer *b = add(&root, 100, 20);
+		root.Measure(dc, MeasureSpec(EXACTLY, 300.0f), MeasureSpec(UNSPECIFIED, 0.0f));
+		root.SetBounds(Bounds(0, 0, 300, 20));
+		root.Layout();
+		EXPECT_TRUE(expectBounds(a, 80, 0, 100, 20));
+		EXPECT_TRUE(expectBounds(b, 190, 0, 100, 20));
+	}
+
+	{
+		// Without a width limit everything is on one row, and a child too wide for any row is
+		// squeezed to fit inside the padding.
+		FlowLayout root(new LayoutParams(WRAP_CONTENT, WRAP_CONTENT));
+		root.SetPadding(Margins(10));
+		add(&root, 100, 20);
+		add(&root, 100, 20);
+		root.Measure(dc, MeasureSpec(UNSPECIFIED, 0.0f), MeasureSpec(UNSPECIFIED, 0.0f));
+		EXPECT_EQ_FLOAT(root.GetMeasuredWidth(), 225.0f);
+		EXPECT_EQ_FLOAT(root.GetMeasuredHeight(), 40.0f);
+
+		FlowLayout narrow(new LayoutParams(WRAP_CONTENT, WRAP_CONTENT));
+		narrow.SetPadding(Margins(10));
+		Spacer *wide = narrow.Add(new Spacer(150.0f, new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT)));
+		narrow.Measure(dc, MeasureSpec(AT_MOST, 100.0f), MeasureSpec(UNSPECIFIED, 0.0f));
+		EXPECT_EQ_FLOAT(wide->GetMeasuredWidth(), 80.0f);
+		EXPECT_EQ_FLOAT(narrow.GetMeasuredWidth(), 100.0f);
+	}
+
+	return true;
+}
+
+bool TestUITextEdit() {
+	using namespace UI;
+
+#if PPSSPP_PLATFORM(MAC) || PPSSPP_PLATFORM(IOS)
+	const KeyInputFlags wordMod = KeyInputFlags::ModAlt;
+#else
+	const KeyInputFlags wordMod = KeyInputFlags::ModCtrl;
+#endif
+
+	TextEdit edit("", "", "");
+	SetFocusedView(&edit, FocusFlags::GOT_FOCUS, true);
+	auto backspace = [&](KeyInputFlags mods) {
+		edit.Key(KeyInput(DEVICE_ID_KEYBOARD, NKCODE_DEL, KeyInputFlags::DOWN | mods));
+	};
+	auto type = [&](int c) {
+		edit.Key(KeyInput(DEVICE_ID_KEYBOARD, c));
+	};
+
+	// Backspacing over a multi-byte character must leave the caret at a character boundary.
+	edit.SetText("a\xC3\xA5\xE6\x97\xA5");  // "aå日"
+	backspace((KeyInputFlags)0);
+	EXPECT_EQ_STR(edit.GetText(), std::string("a\xC3\xA5"));
+	backspace((KeyInputFlags)0);
+	EXPECT_EQ_STR(edit.GetText(), std::string("a"));
+	type('x');
+	EXPECT_EQ_STR(edit.GetText(), std::string("ax"));
+
+	// Same in the middle of the text, where the caret can't be clamped back into place.
+	edit.SetText("\xC3\xA5\xE6\x97\xA5x");  // "å日x"
+	edit.Key(KeyInput(DEVICE_ID_KEYBOARD, NKCODE_DPAD_LEFT, KeyInputFlags::DOWN));
+	backspace((KeyInputFlags)0);
+	type('y');
+	EXPECT_EQ_STR(edit.GetText(), std::string("\xC3\xA5yx"));
+
+	edit.SetText("foo b\xC3\xA5r  ");
+	backspace(wordMod);
+	EXPECT_EQ_STR(edit.GetText(), std::string("foo "));
+	backspace(wordMod);
+	EXPECT_EQ_STR(edit.GetText(), std::string(""));
+	backspace(wordMod);
+	EXPECT_EQ_STR(edit.GetText(), std::string(""));
+
+	SetFocusedView(nullptr, FocusFlags::LOST_FOCUS, true);
 	return true;
 }
 
@@ -4382,6 +5390,98 @@ static bool TestRequestManager() {
 	return true;
 }
 
+// The icon cache is loaded from disk while it's already in use, so entries and downloads may have arrived
+// first.
+static bool TestIconCacheLoad() {
+	const Path path = UnitTestTempPath("unittest_icon.cache");
+	{
+		IconCache saved;
+		EXPECT_TRUE(saved.InsertIcon("a", IconFormat::PNG, std::string("saved a")));
+		EXPECT_TRUE(saved.InsertIcon("b", IconFormat::PNG, std::string("saved b")));
+		EXPECT_TRUE(saved.InsertIcon("c", IconFormat::PNG, std::string("saved c")));
+		FILE *f = File::OpenCFile(path, "wb");
+		EXPECT_TRUE(f);
+		saved.SaveToFile(f);
+		fclose(f);
+	}
+
+	IconCache cache;
+	EXPECT_TRUE(cache.InsertIcon("a", IconFormat::PNG, std::string("newer a, longer")));
+	EXPECT_TRUE(cache.MarkPending("b"));
+	FILE *f = File::OpenCFile(path, "rb");
+	EXPECT_TRUE(f);
+	const bool loaded = cache.LoadFromFile(f);
+	fclose(f);
+	File::Delete(path);
+	EXPECT_TRUE(loaded);
+
+	const IconCacheStats stats = cache.GetStats();
+	EXPECT_EQ_INT(stats.cachedCount, 3);
+	// "a" kept the newer entry.
+	EXPECT_EQ_INT(stats.dataSize, strlen("newer a, longer") + strlen("saved b") + strlen("saved c"));
+	// The download of "b" is no longer waited for, its result is turned away.
+	EXPECT_EQ_INT(stats.pending, 0);
+	EXPECT_TRUE(!cache.InsertIcon("b", IconFormat::PNG, std::string("downloaded b")));
+	return true;
+}
+
+// When the resampler drops a lasting excess of buffered audio, the waveform has to carry on
+// smoothly across the skip: jumping straight ahead was a click.
+static bool TestStereoResamplerExcessDrop() {
+	// Fast-forward caps the buffer at the target, and extra buffering raises the target. Other
+	// tests (the JIT harness) leave fast-forward on.
+	struct Restore {
+		bool fastForward = PSP_CoreParameter().fastForward;
+		bool extraBuffering = g_Config.bExtraAudioBuffering;
+		~Restore() {
+			PSP_CoreParameter().fastForward = fastForward;
+			g_Config.bExtraAudioBuffering = extraBuffering;
+		}
+	} restore;
+	PSP_CoreParameter().fastForward = false;
+	g_Config.bExtraAudioBuffering = false;
+
+	StereoResampler resampler;
+	const int rate = 44100;
+	const double step = 2.0 * 3.14159265358979 * 440.0 / rate;
+	int64_t phase = 0;
+	auto push = [&](int frames) {
+		std::vector<s32> block(frames * 2);
+		for (int i = 0; i < frames; i++) {
+			const s32 v = (s32)(10000.0 * sin(step * (double)phase++));
+			block[i * 2] = v;
+			block[i * 2 + 1] = v;
+		}
+		resampler.PushSamples(block.data(), frames, 1.0f);
+	};
+
+	// Well over the 40 ms target, and kept there for longer than the quarter second the resampler
+	// watches the level over, so it drops the excess.
+	push(3500);
+	std::vector<s16> out;
+	const int pull = 441;
+	for (int i = 0; i < 40; i++) {
+		std::vector<s16> chunk(pull * 2);
+		EXPECT_EQ_INT(resampler.Mix(chunk.data(), pull, false, rate), pull);
+		out.insert(out.end(), chunk.begin(), chunk.end());
+		push(pull);
+	}
+	EXPECT_TRUE(resampler.DroppedExcess() > 0);
+
+	// A 440 Hz sine at this level changes its slope by about 40 per sample. A skip is a step of
+	// up to twice the amplitude.
+	int worst = 0;
+	for (size_t i = 4; i + 2 < out.size(); i += 2) {
+		const int d2 = abs(out[i + 2] - 2 * out[i] + out[i - 2]);
+		worst = std::max(worst, d2);
+	}
+	if (worst > 200) {
+		printf("Worst second difference %d, a discontinuity\n", worst);
+		return false;
+	}
+	return true;
+}
+
 TestItem availableTests[] = {
 #if PPSSPP_ARCH(ARM64) || PPSSPP_ARCH(AMD64) || PPSSPP_ARCH(X86)
 	TEST_ITEM(Arm64Emitter),
@@ -4415,6 +5515,8 @@ TestItem availableTests[] = {
 	TEST_ITEM(Serializer),
 	TEST_ITEM(BlockAllocator),
 	TEST_ITEM(SymbolMap),
+	TEST_ITEM(SymbolMapFiles),
+	TEST_ITEM(Profiler),
 	TEST_ITEM(Hashmaps),
 	TEST_ITEM(Breakpoints),
 	TEST_ITEM(TempBreakpoints),
@@ -4445,6 +5547,11 @@ TestItem availableTests[] = {
 	TEST_ITEM(Path),
 	TEST_ITEM(OverlayHole),
 	TEST_ITEM(AndroidContentURI),
+	TEST_ITEM(Storage),
+	TEST_ITEM(AndroidContentURIMore),
+	TEST_ITEM(PathMore),
+	TEST_ITEM(MemstickFolderCheck),
+	TEST_ITEM(MemstickMove),
 	TEST_ITEM(ThreadManager),
 	TEST_ITEM(WrapText),
 	TEST_ITEM(TinySet),
@@ -4452,6 +5559,7 @@ TestItem availableTests[] = {
 	TEST_ITEM(SmallDataConvert),
 	TEST_ITEM(InputMapping),
 	TEST_ITEM(ComboSuppression),
+	TEST_ITEM(LegacyAxisRemap),
 	TEST_ITEM(EscapeMenuString),
 	TEST_ITEM(VFS),
 	TEST_ITEM(Substitutions),
@@ -4488,6 +5596,8 @@ TestItem availableTests[] = {
 	TEST_ITEM(ZipSlip),
 	TEST_ITEM(PS1Eboot),
 	TEST_ITEM(Lzrc),
+	TEST_ITEM(KirkEcdsa),
+	TEST_ITEM(KirkEcdsaBench),
 	TEST_ITEM(CwCheat),
 	TEST_ITEM(MpegCsc),
 	TEST_ITEM(SplineTessellation),
@@ -4497,10 +5607,15 @@ TestItem availableTests[] = {
 	TEST_ITEM(TextureReplacer),
 	TEST_ITEM(UITabOrder),
 	TEST_ITEM(UIFocusNavigation),
+	TEST_ITEM(UIFlowLayout),
+	TEST_ITEM(UITextEdit),
 	TEST_ITEM(TextDrawerCache),
+	TEST_ITEM(TextDrawerSDL),
+	TEST_ITEM(TextDrawerAlignment),
 	TEST_ITEM(FatShortNames),
 	TEST_ITEM(GEDumpGameID),
 	TEST_ITEM(UmdDiscType),
+	TEST_ITEM(DirectoryFileSystemRemove),
 	TEST_ITEM(QueueBuf),
 	TEST_ITEM(RequestManager),
 	TEST_ITEM(StackWalk),
@@ -4508,6 +5623,8 @@ TestItem availableTests[] = {
 	TEST_ITEM(SaveStateMounts),
 	TEST_ITEM(SaveStatePositionalMounts),
 	TEST_ITEM(SaveStatePeek),
+	TEST_ITEM(StereoResamplerExcessDrop),
+	TEST_ITEM(IconCacheLoad),
 };
 
 int main(int argc, const char *argv[]) {

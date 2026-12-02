@@ -111,9 +111,6 @@ if(CMAKE_CXX_COMPILER MATCHES "webos" OR
 endif()
 
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake/Modules)
-if(NOT IOS)
-	list(APPEND CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake/sdl)
-endif()
 
 include(CheckCXXSourceCompiles)
 include(GNUInstallDirs)
@@ -153,6 +150,14 @@ if(IOS)
 	set(CMAKE_XCODE_GENERATE_SCHEME NO)
 	set(CMAKE_XCODE_SCHEME_ENABLE_GPU_API_VALIDATION FALSE)
 	set(CMAKE_XCODE_SCHEME_ENABLE_GPU_FRAME_CAPTURE_MODE DISABLED)
+	if(CMAKE_GENERATOR STREQUAL "Xcode")
+		# CMake hardcodes the scheme's Archive action to Release, so Release is what we archive.
+		# Give it full debug info, for the dSYM (the installed binary is still stripped).
+		add_compile_options($<$<CONFIG:Release>:-g>)
+		# Archiving strips every target, which takes the debug info out of the static libraries before
+		# the app links them, leaving the dSYM with only the app's own files. The app target turns it back on.
+		set(CMAKE_XCODE_ATTRIBUTE_STRIP_INSTALLED_PRODUCT NO)
+	endif()
 	if(IOS_APP_STORE)
 		add_compile_definitions(PPSSPP_PLATFORM_IOS_APP_STORE)
 		message("iOS App Store build")
@@ -175,6 +180,7 @@ option(USING_EGL "Set to ON if target environment uses EGL" ${USING_EGL})
 option(USING_FBDEV "Set to ON if target environment uses fbdev (eg. Pandora)" ${USING_FBDEV})
 option(USING_GLES2 "Set to ON if target device uses OpenGL ES 2.0" ${USING_GLES2})
 option(USING_X11_VULKAN "Set to OFF if target environment doesn't use X11 for Vulkan" ON)
+option(PPSSPP_NO_X11 "Set to ON if target environment has no X11 headers (SDL/EGL)" OFF)
 option(USE_WAYLAND_WSI "Enable or disable Wayland WSI support for Vulkan" ON)
 option(USE_VULKAN_DISPLAY_KHR "Enable or disable full screen display of Vulkan" ${USE_VULKAN_DISPLAY_KHR})
 # :: Frontends
@@ -295,6 +301,14 @@ if(LIBRETRO)
 	add_compile_definitions(HAVE_LIBRETRO_VFS)
 endif()
 
+if(USE_LIBNX)
+	# The guards spread through Common and Core have always been spelled
+	# HAVE_LIBNX; nothing in-tree defined it, so they only ever fired for
+	# out-of-tree Switch builds that passed it themselves. There is no GLU
+	# on the Switch either.
+	add_compile_definitions(HAVE_LIBNX GLEW_NO_GLU)
+endif()
+
 if(ANDROID)
 	set(MOBILE_DEVICE ON)
 	set(USING_GLES2 ON)
@@ -342,7 +356,7 @@ elseif(NOT OPENGL_LIBRARIES AND USING_GLES2)
 	set(OPENGL_LIBRARIES GLESv2 EGL)
 endif()
 
-# The iOS app is Vulkan (MoltenVK) only. Must match PPSSPP_API_ANY_GL in ppsspp_config.h.
+# The iOS app is Metal only. Must match PPSSPP_API_ANY_GL in ppsspp_config.h.
 if(IOS AND NOT LIBRETRO)
 	set(NO_OPENGL ON)
 endif()
@@ -426,6 +440,9 @@ if(USING_EGL)
 endif()
 if(USING_FBDEV)
 	add_compile_definitions(USING_FBDEV EGL_NO_X11)
+endif()
+if(PPSSPP_NO_X11)
+	add_compile_definitions(PPSSPP_NO_X11)
 endif()
 if(USING_GLES2)
 	add_compile_definitions(USING_GLES2)
@@ -629,7 +646,8 @@ include_directories(ext/OpenXR-SDK/include)
 include_directories(ext)
 
 include_directories(Common)
-if(USING_GLES2 OR (USING_EGL AND NOT USING_FBDEV))
+# libnx has no X11 to find, and GLES there comes from the Switch's own EGL.
+if((USING_GLES2 OR (USING_EGL AND NOT USING_FBDEV)) AND NOT USE_LIBNX)
 	find_package(X11)
 endif()
 
@@ -1148,6 +1166,9 @@ if(ANDROID AND NOT LIBRETRO)
 		# what openxr_loader was previously only being linked into.
 		target_link_libraries(ppsspp_jni openxr_loader)
 	endif()
+	# Calls between our own functions bind directly, rather than through the PLT (which cost a few
+	# percent of the emulator thread on a Galaxy S8). Nothing outside needs to interpose them.
+	target_link_options(ppsspp_jni PRIVATE "-Wl,-Bsymbolic-functions")
 	if(ARM64)
 		# Support 16kb page size on Android
 		target_link_options(ppsspp_jni PRIVATE "-Wl,-z,max-page-size=16384")
@@ -1277,6 +1298,10 @@ set(NativeAssets
 	assets/Roboto_Condensed-Light.ttf
 	assets/Roboto_Condensed-Bold.ttf
 	assets/Roboto_Condensed-Italic.ttf
+	assets/Roboto_SemiCondensed-Regular.ttf
+	assets/Roboto_SemiCondensed-Light.ttf
+	assets/Roboto_SemiCondensed-Bold.ttf
+	assets/Roboto_SemiCondensed-Italic.ttf
 	assets/Inconsolata-Regular.ttf
 	assets/compat.ini
 	assets/adhoc-servers.json
@@ -1400,6 +1425,7 @@ if(UNITTEST)
 		unittest/TestZipSlip.cpp
 		unittest/TestPS1Eboot.cpp
 		unittest/TestLzrc.cpp
+		unittest/TestKirk.cpp
 		unittest/TestCwCheat.cpp
 		unittest/TestMpegCsc.cpp
 		unittest/TestSplineTessellation.cpp
@@ -1608,11 +1634,6 @@ if(IOS AND NOT LIBRETRO)
 	if(IOS_DEBUG)
 		file(INSTALL pspautotests DESTINATION ${CMAKE_CURRENT_BINARY_DIR}/assets)
 	endif()
-	if(TVOS)
-		set(MOLTENVK_SLICE tvos-arm64)
-	else()
-		set(MOLTENVK_SLICE ios-arm64)
-	endif()
 	set(RSRC_XIB_FILES "Launch Screen.storyboard" ${CMAKE_CURRENT_SOURCE_DIR}/ios/assets.xcassets)
 
 	set_source_files_properties(${RSRC_XIB_FILES}
@@ -1625,15 +1646,6 @@ if(IOS AND NOT LIBRETRO)
 	#else()
 	set(APP_DIR_NAME "$<TARGET_FILE_DIR:PPSSPP>")
 	#endif()
-
-	# Can't figure out properly using .xcframework from CMake, so just linking directly to the .a file.
-	# The simulator renders with Metal only, and loads no Vulkan (see PPSSPP_VK_STATIC).
-	if(IOS_PLATFORM STREQUAL "SIMULATOR")
-		set(MOLTENVK_LIB "")
-	else()
-		set(MOLTENVK_LIB "${CMAKE_CURRENT_SOURCE_DIR}/ios/MoltenVK/MoltenVK.xcframework/${MOLTENVK_SLICE}/libMoltenVK.a")
-	endif()
-	target_link_libraries(${TargetBin} ${MOLTENVK_LIB})
 
 	set(MACOSX_DEPLOYMENT_TARGET ${DEPLOYMENT_TARGET})
 	set(PRODUCT_NAME "PPSSPP")
@@ -1674,9 +1686,6 @@ if(IOS AND NOT LIBRETRO)
 	)
 
 	target_compile_options(${TargetBin} PRIVATE
-		$<$<CONFIG:Release>:-g -gline-tables-only>
-	)
-	target_compile_options(${TargetBin} PRIVATE
 		$<$<CONFIG:RelWithDebInfo>:-g>
 	)
 	set_target_properties(${TargetBin} PROPERTIES
@@ -1697,6 +1706,10 @@ if(IOS AND NOT LIBRETRO)
 		XCODE_ATTRIBUTE_ENABLE_BITCODE NO
 
 		XCODE_ATTRIBUTE_DEBUG_INFORMATION_FORMAT "dwarf-with-dsym"
+		# CMake points CONFIGURATION_BUILD_DIR (the default dSYM folder) into the CMake build dir,
+		# where Archive doesn't look, so the dSYM never made it into the .xcarchive. Archive overrides
+		# SYMROOT with its own BuildProductsPath, which it collects dSYMs from.
+		XCODE_ATTRIBUTE_DWARF_DSYM_FOLDER_PATH "$(SYMROOT)/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)"
 		XCODE_ATTRIBUTE_DEPLOYMENT_POSTPROCESSING[variant=Release] "YES"
 		XCODE_ATTRIBUTE_STRIP_INSTALLED_PRODUCT[variant=Release] "YES"
 
@@ -1738,7 +1751,6 @@ if(IOS AND NOT LIBRETRO)
 		# PPSSPPHeadless as an app of its own (org.ppsspp.headless), for running frame dumps on a
 		# device. Signed for development, so devicectl can copy files in and out of its container.
 		target_link_libraries(PPSSPPHeadless
-			${MOLTENVK_LIB}
 			"-framework Foundation -framework UIKit -framework CoreGraphics -framework CoreText -framework QuartzCore -framework Metal -framework IOSurface -framework AudioToolbox -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework UniformTypeIdentifiers"
 		)
 		if(NOT ICONV_LIBRARY)

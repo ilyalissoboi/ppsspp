@@ -58,6 +58,12 @@
 #include "Core/HLE/sceKernelModule.h"
 #include "Core/HLE/PopsBoot.h"
 #include "Core/Util/PSARUnpack.h"
+#include "Core/HLE/sceKernelMemory.h"
+
+#if PPSSPP_PLATFORM(SWITCH)
+// Defined in FileUtil.cpp
+extern char *realpath(const char *name, char *resolved);
+#endif
 
 static void UseLargeMem(int memsize) {
 	if (memsize != 1) {
@@ -112,6 +118,29 @@ void DumpBlockDeviceAsync(std::shared_ptr<BlockDevice> bd, Path destPath, std::s
 	}
 }
 
+static bool HasUmdPlaylist(const std::shared_ptr<BlockDevice> &bd) {
+	SequentialHandleAllocator handles;
+	ISOFileSystem iso(&handles, bd);
+	return iso.GetFileInfo("/UMD_VIDEO/PLAYLIST.UMD").exists || iso.GetFileInfo("/UMD_AUDIO/PLAYLIST.UMD").exists;
+}
+
+// Detect and choose the correct media volume for multi-volume disc images
+static std::shared_ptr<BlockDevice> ChooseMediaVolume(FileLoader *fileLoader, const std::shared_ptr<BlockDevice> &bd) {
+	u32 secondStart, secondBlocks;
+	// Use the 1st volume if there's no 2nd one (the cheaper check, and the usual case), or if it
+	// already has the UMD-Video playlist.
+	if (!FindMediaVolume(bd.get(), &secondStart, &secondBlocks) || HasUmdPlaylist(bd)) {
+		return bd;
+	}
+	auto second = std::make_shared<PartitionBlockDevice>(fileLoader, bd, secondStart, secondBlocks);
+	// Validate that found 2nd volume has valid UMD-Video content
+	if (!HasUmdPlaylist(second)) {
+		return bd;
+	}
+	INFO_LOG(Log::Loader, "Using the media volume at block %u of %s", secondStart, fileLoader->GetPath().c_str());
+	return second;
+}
+
 bool MountGameISO(FileLoader *fileLoader, std::string *errorString) {
 	std::shared_ptr<IFileSystem> fileSystem;
 	std::shared_ptr<IFileSystem> blockSystem;
@@ -124,6 +153,11 @@ bool MountGameISO(FileLoader *fileLoader, std::string *errorString) {
 		if (!bd) {
 			// Can only fail if the ISO is bad.
 			return false;
+		}
+
+		// If launching via XMB and the disc has no bootable game, mount the media volume instead.
+		if (PSP_CoreParameter().fileToStart.GetFilename() == "vshmain.prx" && !UmdHasBootableGame(bd)) {
+			bd = ChooseMediaVolume(fileLoader, bd);
 		}
 
 		auto iso = std::make_shared<ISOFileSystem>(&pspFileSystem, bd);
@@ -143,7 +177,8 @@ bool LoadParamSFOFromDisc() {
 	PSPFileInfo fileInfo = pspFileSystem.GetFileInfo(sfoPath.c_str());
 	if (fileInfo.exists) {
 		std::vector<u8> paramsfo;
-		pspFileSystem.ReadEntireFile(sfoPath, paramsfo);
+		// A real PARAM.SFO is a KB or two.
+		pspFileSystem.ReadEntireFile(sfoPath, paramsfo, false, 1024 * 1024);
 		if (g_paramSFO.ReadSFO(paramsfo)) {
 			g_paramSFORaw = g_paramSFO;
 			return true;
@@ -196,6 +231,7 @@ void InitMemorySizeForGame() {
 		g_RemasterMode = true;
 		Memory::g_MemorySize = entry.memorySize;
 		g_DoubleTextureCoordinates = entry.doubleTextureCoordinates;
+		g_RemasterHLEFonts = entry.hleFonts;
 		break;
 	}
 	if (g_RemasterMode) {
@@ -335,8 +371,21 @@ static std::string FindGameUpdatePBOOT(const std::string &discId, const std::str
 			path.c_str(), updateDiscVersion.c_str(), discVersion.c_str());
 	}
 
+	// An update that isn't newer than the disc has nothing to add. A modified disc can have the
+	// update built in, and booting the stock update would replace its executable.
+	const std::string updateAppVer = sfo.GetValueString("APP_VER");
+	const std::string discAppVer = g_paramSFO.GetValueString("APP_VER");
+	int updateMajor, updateMinor, discMajor, discMinor;
+	if (sscanf(updateAppVer.c_str(), "%d.%d", &updateMajor, &updateMinor) == 2 &&
+		sscanf(discAppVer.c_str(), "%d.%d", &discMajor, &discMinor) == 2 &&
+		(updateMajor < discMajor || (updateMajor == discMajor && updateMinor <= discMinor))) {
+		NOTICE_LOG(Log::Loader, "Ignoring '%s': its app version %s isn't newer than the disc's %s",
+			path.c_str(), updateAppVer.c_str(), discAppVer.c_str());
+		return std::string();
+	}
+
 	NOTICE_LOG(Log::Loader, "Booting game update '%s' (app version %s) instead of the disc's executable",
-		path.c_str(), sfo.GetValueString("APP_VER").c_str());
+		path.c_str(), updateAppVer.c_str());
 	return path;
 }
 
@@ -536,6 +585,11 @@ bool Load_PSP_ELF_PBP(FileLoader *fileLoader, std::string_view discId, bool load
 	if (PSP_CoreParameter().mountIsoLoader != nullptr) {
 		std::shared_ptr<BlockDevice> bd(ConstructBlockDevice(PSP_CoreParameter().mountIsoLoader, error_string));
 		if (bd) {
+			// If launching via XMB, mount the media volume if the disc has one.
+			if (fileLoader->GetPath().GetFilename() == "vshmain.prx") {
+				bd = ChooseMediaVolume(PSP_CoreParameter().mountIsoLoader, bd);
+			}
+
 			auto umd2 = std::make_shared<ISOFileSystem>(&pspFileSystem, bd);
 			auto blockSystem = std::make_shared<ISOBlockSystem>(umd2);
 
@@ -669,7 +723,7 @@ bool Load_PSP_POPS(FileLoader *fileLoader, std::string *error_string) {
 	static const char *const popsmanPath = "flash0:/kd/popsman.prx";
 	if (!pspFileSystem.GetFileInfo(popsmanPath).exists) {
 		auto er = GetI18NCategory(I18NCat::ERRORS);
-		*error_string = er->T("PS1NoFirmware", "PS1 games need the PS1 emulator in the PSP's firmware, and no firmware is installed. Install firmware 6.00 to 6.61 from an official PSP update file in Settings > Tools > PSP Firmware. Starting a PSP game whose disc has an updater on it also installs its firmware.");
+		*error_string = er->T("PS1NoFirmware", "PS1 games need the PS1 emulator in the PSP's firmware, and no firmware is installed. Install firmware 6.00 to 6.61 from an official PSP update file in Settings > System > PSP firmware (XMB). Starting a PSP game whose disc has an updater on it also installs its firmware.");
 		return false;
 	}
 

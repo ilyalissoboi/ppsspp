@@ -88,6 +88,7 @@
     <ClCompile Include="..\..\Core\HLE\HLEHelperThread.cpp" />
     <ClCompile Include="..\..\Core\HLE\HLETables.cpp" />
     <ClCompile Include="..\..\Core\HLE\KUBridge.cpp" />
+    <ClCompile Include="..\..\Core\HLE\SystemCtrl.cpp" />
     <ClCompile Include="..\..\Core\HLE\sceSysreg.cpp" />
     <ClCompile Include="..\..\Core\HLE\PopsBoot.cpp" />
     <ClCompile Include="..\..\Core\HLE\proAdhoc.cpp" />
@@ -266,6 +267,7 @@
     <ClCompile Include="..\..\Core\Util\AtracTrack.cpp" />
     <ClCompile Include="..\..\Core\Util\GameDB.cpp" />
     <ClCompile Include="..\..\Core\Util\MemStick.cpp" />
+    <ClCompile Include="..\..\Core\Util\StorageTest.cpp" />
     <ClCompile Include="..\..\Core\Util\PortManager.cpp" />
     <ClCompile Include="..\..\Core\Util\RecentFiles.cpp" />
     <ClCompile Include="..\..\Core\WebServer.cpp" />
@@ -518,6 +520,7 @@
     <ClInclude Include="..\..\Core\HLE\HLETables.h" />
     <ClInclude Include="..\..\Core\HLE\KernelWaitHelpers.h" />
     <ClInclude Include="..\..\Core\HLE\KUBridge.h" />
+    <ClInclude Include="..\..\Core\HLE\SystemCtrl.h" />
     <ClInclude Include="..\..\Core\HLE\sceSysreg.h" />
     <ClInclude Include="..\..\Core\HLE\PopsBoot.h" />
     <ClInclude Include="..\..\Core\HLE\AdhocTransport.h" />
@@ -674,6 +677,7 @@
     <ClInclude Include="..\..\Core\Util\AtracTrack.h" />
     <ClInclude Include="..\..\Core\Util\GameDB.h" />
     <ClInclude Include="..\..\Core\Util\MemStick.h" />
+    <ClInclude Include="..\..\Core\Util\StorageTest.h" />
     <ClInclude Include="..\..\Core\Util\PortManager.h" />
     <ClInclude Include="..\..\Core\Util\RecentFiles.h" />
     <ClInclude Include="..\..\Core\WebServer.h" />
@@ -682,6 +686,7 @@
     <ClInclude Include="..\..\Core\Util\DisArm64.h" />
     <ClInclude Include="..\..\Core\Util\GameManager.h" />
     <ClInclude Include="..\..\Core\Util\PPGeDraw.h" />
+    <ClInclude Include="..\..\Core\Util\KL4E.h" />
     <ClInclude Include="..\..\Core\Util\PSARUnpack.h" />
     <ClInclude Include="..\..\Core\Util\PkgUnpack.h" />
     <ClInclude Include="..\..\Core\WaveFile.h" />

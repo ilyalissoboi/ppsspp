@@ -112,15 +112,13 @@ protected:
 		auto pa = GetI18NCategory(I18NCat::PAUSE);
 		auto di = GetI18NCategory(I18NCat::DIALOG);
 
-		ScrollView *scroll = new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 1.0f));
-		LinearLayout *content = new LinearLayout(ORIENT_VERTICAL);
-		Margins contentMargins(10, 0);
-		content->Add(new AsyncImageFileView(screenshotFilename_, IS_KEEP_ASPECT, new LinearLayoutParams(480, 272, contentMargins)))->SetCanBeFocused(false);
+		ScrollView *scroll = parent->Add(new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 1.0f)));
+		LinearLayout *content = scroll->Add(new LinearLayout(ORIENT_VERTICAL));
+		content->Add(new AsyncImageFileView(screenshotFilename_, IS_KEEP_ASPECT, new LinearLayoutParams(480, 272)))->SetCanBeFocused(false);
 
-		GridLayoutSettings gridsettings(235, 64, 10);
+		GridLayoutSettings gridsettings(230, 64, 12);
 		gridsettings.fillCells = true;
-		GridLayout *grid = content->Add(new GridLayoutList(gridsettings, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(10, 0))));
-
+		GridLayout *grid = content->Add(new GridLayoutList(gridsettings, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
 		const bool hasUndo = SaveState::HasUndoSaveInSlot(saveStatePrefix_, slot_);
 		const bool undoEnabled = g_Config.bEnableStateUndo;
 
@@ -141,11 +139,9 @@ protected:
 		if (undoButton) {
 			grid->Add(undoButton)->OnClick.Handle(this, &ScreenshotViewScreen::OnUndoState);
 		}
-		grid->Add(new Choice(di->T("Back"), ImageID("I_NAVIGATE_BACK")))->OnClick.Handle<UIScreen>(this, &UIScreen::OnBack);
 		grid->Add(new Choice(di->T("Rename state"), ImageID("I_EDIT_TEXT")))->OnClick.Handle(this, &ScreenshotViewScreen::OnChangeState);
-
-		scroll->Add(content);
-		parent->Add(scroll);
+		grid->Add(new Choice(di->T("Back"), ImageID("I_CHEVRON_LEFT")))->OnClick.Handle<UIScreen>(this, &UIScreen::OnBack);
+		grid->SetRoundCorners();
 	}
 
 private:
@@ -275,6 +271,8 @@ private:
 SaveSlotView::SaveSlotView(std::string_view saveStatePrefix, int slot, UI::LayoutParams *layoutParams) : UI::LinearLayout(ORIENT_HORIZONTAL, layoutParams), slot_(slot), saveStatePrefix_(saveStatePrefix) {
 	using namespace UI;
 
+	SetRoundCorners();
+
 	screenshotFilename_ = SaveState::GenerateSaveSlotPath(saveStatePrefix_, slot, SaveState::SCREENSHOT_EXTENSION);
 
 	std::string number = StringFromFormat("%d", slot + 1);
@@ -311,11 +309,18 @@ SaveSlotView::SaveSlotView(std::string_view saveStatePrefix, int slot, UI::Layou
 		OnScreenshotClicked.Trigger(e);
 	});
 
+	// A save to this slot is still being written (slow storage, a save asked for just before the menu
+	// opened). The screen is rebuilt when it finishes, on UIMessage::SAVESTATE_SLOT_SAVED.
+	const bool savePending = SaveState::IsSlotSavePending(saveStatePrefix_, slot_);
+	saveStateButton_->SetEnabled(!savePending);
+	fv->SetEnabled(!savePending);
+
 	if (SaveState::HasSaveInSlot(saveStatePrefix_, slot_)) {
 		if (!Achievements::HardcoreModeActive()) {
 			loadStateButton_ = buttons->Add(new Button(pa->T("Load State"), new LinearLayoutParams(0.0, Gravity::G_VCENTER)));
 			loadStateButton_->OnClick.Handle(this, &SaveSlotView::OnLoadState);
 			loadStateButton_->SetRoundCorners();
+			loadStateButton_->SetEnabled(!savePending);
 		}
 
 		std::string nameStr = SaveState::GetSlotCustomName(saveStatePrefix_, slot_);
@@ -333,19 +338,23 @@ SaveSlotView::SaveSlotView(std::string_view saveStatePrefix, int slot, UI::Layou
 		}
 
 		if (!dateStr.empty()) {
-			TextView *dateView = new TextView(dateStr, new LinearLayoutParams(0.0, Gravity::G_VCENTER));
+			TextView *dateView = new TextView(dateStr, new LinearLayoutParams(0.0, Gravity::G_VCENTER, Margins(12, 4, 0, 0)));
 			dateView->SetSmall(true);
 			lines->Add(dateView)->SetShadow(true);
 		}
 	} else {
 		fv->SetFilename(Path());
 	}
+
+	if (savePending) {
+		buttons->Add(new Spinner(nullptr, 0, new LinearLayoutParams(32.0f, 32.0f, 0.0f, Gravity::G_VCENTER)));
+	}
 }
 
 void SaveSlotView::Draw(UIContext &dc) {
 	if (g_Config.iCurrentStateSlot == slot_) {
-		dc.FillRect(UI::Drawable(0x70000000), GetBounds().Expand(3));
-		dc.FillRect(UI::Drawable(0x70FFFFFF), GetBounds().Expand(3));
+		dc.FillRoundRect(UI::Drawable(0x70000000), GetBounds(), dc.GetTheme().choiceRoundRadius);
+		dc.FillRoundRect(UI::Drawable(0x70FFFFFF), GetBounds(), dc.GetTheme().choiceRoundRadius);
 	}
 	UI::LinearLayout::Draw(dc);
 }
@@ -454,9 +463,10 @@ void GamePauseScreen::CreateSavestateControls(UI::LinearLayout *leftColumnItems,
 
 	using namespace UI;
 
-	leftColumnItems->SetSpacing(10.0);
+	leftColumnItems->SetSpacing(0.0);
 	for (int i = 0; i < g_Config.iSaveStateSlotCount; i++) {
-		SaveSlotView *slot = leftColumnItems->Add(new SaveSlotView(saveStatePrefix_, i, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Gravity::G_HCENTER, Margins(0,0,0,0))));
+		SaveSlotView *slot = leftColumnItems->Add(new SaveSlotView(saveStatePrefix_, i, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Gravity::G_HCENTER, Margins(0))));
+		slot->SetPadding(Margins(6));
 		slot->OnStateLoaded.Handle(this, &GamePauseScreen::OnState);
 		slot->OnStateSaved.Handle(this, &GamePauseScreen::OnState);
 		slot->OnLoadRequested.Add([this](UI::EventParams &e) {
@@ -495,16 +505,16 @@ void GamePauseScreen::CreateSavestateControls(UI::LinearLayout *leftColumnItems,
 
 	*extraRow = nullptr;
 
-	LinearLayout *buttonRow = new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(Margins(10, 0, 0, 10)));
+	LinearLayout *buttonRow = new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(Margins(0, 0, 0, 0)));
 	if (g_Config.bEnableStateUndo && !Achievements::HardcoreModeActive() && NetworkAllowSaveState()) {
-		UI::Choice *saveUndoButton = buttonRow->Add(new Choice(pa->T("Undo last save"), ImageID("I_NAVIGATE_BACK"), new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT)));
+		UI::Button *saveUndoButton = buttonRow->Add(new Button(pa->T("Undo last save"), ImageID("I_CHEVRON_LEFT"), new LinearLayoutParams(WRAP_CONTENT, ITEM_HEIGHT)));
 		saveUndoButton->SetEnabled(SaveState::HasUndoLastSave(saveStatePrefix_));
 		saveUndoButton->OnClick.Add([this](UI::EventParams &e) {
 			SaveState::UndoLastSave(saveStatePrefix_);
 			RecreateViews();
 		});
 
-		UI::Choice *loadUndoButton = buttonRow->Add(new Choice(pa->T("Undo last load"), ImageID("I_NAVIGATE_BACK"), new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT)));
+		UI::Button *loadUndoButton = buttonRow->Add(new Button(pa->T("Undo last load"), ImageID("I_NAVIGATE_BACK"), new LinearLayoutParams(WRAP_CONTENT, ITEM_HEIGHT)));
 		loadUndoButton->SetEnabled(SaveState::HasUndoLoad(saveStatePrefix_));
 		loadUndoButton->OnClick.Add([this](UI::EventParams &e) {
 			CloseAfterStateLoad([this](SaveState::Callback callback) {
@@ -514,7 +524,7 @@ void GamePauseScreen::CreateSavestateControls(UI::LinearLayout *leftColumnItems,
 	}
 
 	if (g_Config.iRewindSnapshotInterval > 0 && !Achievements::HardcoreModeActive() && NetworkAllowSaveState()) {
-		UI::Choice *rewindButton = buttonRow->Add(new Choice(pa->T("Rewind"), ImageID("I_REWIND"), new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT)));
+		UI::Button *rewindButton = buttonRow->Add(new Button(pa->T("Rewind"), ImageID("I_REWIND"), new LinearLayoutParams(WRAP_CONTENT, ITEM_HEIGHT)));
 		rewindButton->SetEnabled(SaveState::CanRewind());
 		rewindButton->OnClick.Add([this](UI::EventParams &e) {
 			CloseAfterStateLoad([](SaveState::Callback callback) {
@@ -526,7 +536,7 @@ void GamePauseScreen::CreateSavestateControls(UI::LinearLayout *leftColumnItems,
 	if (buttonRow->GetNumSubviews() == 0) {
 		delete buttonRow;
 	} else {
-		buttonRow->ApplyRoundCorners();
+		buttonRow->SetRoundCorners();
 		*extraRow = buttonRow;
 	}
 }
@@ -544,10 +554,10 @@ UI::Margins GamePauseScreen::RootMargins() const {
 void GamePauseScreen::CreateViews() {
 	using namespace UI;
 
-	bool portrait = GetDeviceOrientation() == DeviceOrientation::Portrait;
+	const bool portrait = GetDeviceOrientation() == DeviceOrientation::Portrait;
 
-	Margins scrollMargins(0, 10, 0, 0);
-	Margins actionMenuMargins(0, 10, 15, 0);
+	Margins scrollMargins(12, 12, 12, 0);
+	Margins actionMenuMargins(0, 12, 15, 0);
 	auto gr = GetI18NCategory(I18NCat::GRAPHICS);
 	auto pa = GetI18NCategory(I18NCat::PAUSE);
 	auto ac = GetI18NCategory(I18NCat::ACHIEVEMENTS);
@@ -571,7 +581,7 @@ void GamePauseScreen::CreateViews() {
 		} else {
 			title = g_paramSFO.GetValueString("TITLE");
 		}
-		TopBar *topBar = new TopBar(*screenManager()->getUIContext(), TopBarFlags::ContextMenuButton, title);
+		TopBar *topBar = new TopBar(*screenManager()->getUIContext(), TopBarFlags::ContextMenuButton, title, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(12, 12, 12, 0)));
 		root_->Add(topBar);
 
 		topBar->OnContextMenuClick.Add([this, portrait](UI::EventParams &e) {
@@ -605,10 +615,10 @@ void GamePauseScreen::CreateViews() {
 		const InfraDNSConfig &dnsConfig = GetInfraDNSConfig();
 		LinearLayout *networkInfo = saveDataScrollItems->Add(new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(12, 0))));
 		if (dnsConfig.loaded && __NetApctlConnected()) {
-			networkInfo->Add(new NoticeView(NoticeLevel::SUCCESS, ApplySafeSubstitutions("%1: %2", nw->T("Network connected"), nw->T("Infrastructure")), ""));
+			networkInfo->Add(new NoticeView(NoticeLevel::SUCCESS, ApplySafeSubstitutions("%1: %2", nw->T("Network connected"), nw->T("Infrastructure")), ""))->SetRoundCorners();
 
 			if (dnsConfig.state == InfraGameState::NotWorking) {
-				networkInfo->Add(new NoticeView(NoticeLevel::WARN, nw->T("Some network functionality in this game is not working"), ""));
+				networkInfo->Add(new NoticeView(NoticeLevel::WARN, nw->T("Some network functionality in this game is not working"), ""))->SetRoundCorners();
 				if (!dnsConfig.workingIDs.empty()) {
 					std::string str(nw->T("Other versions of this game that should work:"));
 					for (auto &id : dnsConfig.workingIDs) {
@@ -618,7 +628,7 @@ void GamePauseScreen::CreateViews() {
 					networkInfo->Add(new TextView(str));
 				}
 			} else if (dnsConfig.state == InfraGameState::Unknown) {
-				networkInfo->Add(new NoticeView(NoticeLevel::WARN, nw->T("Network functionality in this game is not guaranteed"), ""));
+				networkInfo->Add(new NoticeView(NoticeLevel::WARN, nw->T("Network functionality in this game is not guaranteed"), ""))->SetRoundCorners();
 			}
 			if (!dnsConfig.revivalTeam.empty()) {
 				networkInfo->Add(new TextView(std::string(nw->T("Infrastructure server provided by:"))));
@@ -637,19 +647,20 @@ void GamePauseScreen::CreateViews() {
 			// If we have it (thanks to the server list), add more metadata about the connected ad-hoc server here.
 			AdhocServerListEntry entry{};
 			if (AdhocGetServerByHost(g_Config.sProAdhocServer, &entry)) {
-				networkInfo->Add(new NoticeView(NoticeLevel::SUCCESS, ApplySafeSubstitutions("%1: %2", nw->T("AdHoc server"), nw->T("Connected")), ""));
+				networkInfo->Add(new NoticeView(NoticeLevel::SUCCESS, ApplySafeSubstitutions("%1: %2", nw->T("AdHoc server"), nw->T("Connected")), ""))->SetRoundCorners();
 				Choice *status = networkInfo->Add(new Choice(ApplySafeSubstitutions(nw->T("Server status: %1"), entry.name), new LinearLayoutParams(WRAP_CONTENT, ITEM_HEIGHT)));
 				status->SetIconLeft(ImageID("I_INFO"));
 				status->OnClick.Add([this, entry](UI::EventParams &) {
 					screenManager()->push(new AdhocServerInfoScreen(entry));
 				});
+				status->SetRoundCorners();
 			} else {
 				// Awkwardly re-using a string here
-				networkInfo->Add(new NoticeView(NoticeLevel::SUCCESS, ApplySafeSubstitutions("%1: %2 (%3)", nw->T("AdHoc server"), nw->T("Connected"), g_Config.sProAdhocServer), ""));
+				networkInfo->Add(new NoticeView(NoticeLevel::SUCCESS, ApplySafeSubstitutions("%1: %2 (%3)", nw->T("AdHoc server"), nw->T("Connected"), g_Config.sProAdhocServer), ""))->SetRoundCorners();
 			}
 		} else {
 			// Hm, other kind of network connection, maybe plain sockets.
-			networkInfo->Add(new NoticeView(NoticeLevel::SUCCESS, nw->T("Network connected"), ""));
+			networkInfo->Add(new NoticeView(NoticeLevel::SUCCESS, nw->T("Network connected"), ""))->SetRoundCorners();
 		}
 	}
 
@@ -661,12 +672,12 @@ void GamePauseScreen::CreateViews() {
 
 	if (showSavestateControls) {
 		if (PSP_CoreParameter().compat.flags().SaveStatesNotRecommended) {
-			LinearLayout *horiz = new LinearLayout(ORIENT_HORIZONTAL);
-			saveDataScrollItems->Add(horiz);
-			horiz->Add(new NoticeView(NoticeLevel::WARN, pa->T("Using save states is not recommended in this game"), "", new LinearLayoutParams(1.0f)));
-			horiz->Add(new Button(di->T("More info")))->OnClick.Add([](UI::EventParams &e) {
-				System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://www.ppsspp.org/docs/troubleshooting/save-state-time-warps");
+			LinearLayout *horiz = saveDataScrollItems->Add(new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
+			horiz->Add(new NoticeView(NoticeLevel::WARN, pa->T("Using save states is not recommended in this game"), "", new LinearLayoutParams(1.0f)))->SetRoundCorners();
+			horiz->Add(new Choice(di->T("More info"), ImageID("I_LINK_OUT_QUESTION"), new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT)))->OnClick.Add([](UI::EventParams &e) {
+				System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://www.ppsspp.org/docs/troubleshooting/save-state-time-warps/");
 			});
+			horiz->SetRoundCorners();
 		}
 		LinearLayout *extraRow = nullptr;
 		CreateSavestateControls(saveDataScrollItems, &extraRow);
@@ -688,7 +699,7 @@ void GamePauseScreen::CreateViews() {
 
 		// And tack on an explanation for why savestate options are not available.
 		if (!achievementsAllowSavestates) {
-			saveDataScrollItems->Add(new NoticeView(NoticeLevel::INFO, ac->T("Save states not available in Hardcore Mode"), ""));
+			saveDataScrollItems->Add(new NoticeView(NoticeLevel::INFO, ac->T("Save states not available in Hardcore Mode"), ""))->SetRoundCorners();
 		}
 
 		if (PSP_CoreParameter().fileType == IdentifiedFileType::PPSSPP_GE_DUMP) {
@@ -716,7 +727,6 @@ void GamePauseScreen::CreateViews() {
 	} else {
 		middleColumn = new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(ITEM_HEIGHT, FILL_PARENT, Margins(0, 10, 0, 15)));
 		root_->Add(middleColumn);
-		middleColumn->SetSpacing(0.0f);
 
 		ViewGroup *buttonColumnScroll = new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(320, FILL_PARENT, actionMenuMargins));
 		buttonColumn = new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT));
@@ -724,7 +734,8 @@ void GamePauseScreen::CreateViews() {
 		root_->Add(buttonColumnScroll);
 	}
 
-	LinearLayout *rightColumnItems = new LinearLayout(ORIENT_VERTICAL);
+	ChoiceGroupList *rightColumnItems = new ChoiceGroupList();
+	rightColumnItems->SetPadding(Margins(portrait ? 12 : 0, 0, 12, 12));
 	rightColumnItems->SetSpacing(12.0f);
 
 	buttonColumn->Add(rightColumnItems);
@@ -828,26 +839,20 @@ void GamePauseScreen::CreateViews() {
 	exit->SetEnabled(!bootPending_);
 
 	if (middleColumn) {
-		middleColumn->SetSpacing(portrait ? 12.0f : 0.0f);
+		middleColumn->SetSpacing(12.0f);
 		playButton_ = middleColumn->Add(new Choice(g_Config.bRunBehindPauseMenu ? ImageID("I_PAUSE_LINE") : ImageID("I_PLAY_LINE"), new LinearLayoutParams(64, 64)));
 		playButton_->OnClick.Add([this](UI::EventParams &e) {
 			g_Config.bRunBehindPauseMenu = !g_Config.bRunBehindPauseMenu;
 			playButton_->SetIconLeft(g_Config.bRunBehindPauseMenu ? ImageID("I_PAUSE_LINE") : ImageID("I_PLAY_LINE"));
 		});
-		playButton_->SetRoundCorners();
 
 		bool mustRunBehind = MustRunBehind();
 		playButton_->SetEnabled(!mustRunBehind);
-
-		if (!portrait) {
-			middleColumn->Add(new Spacer(12.0f));
-		}
 
 		Choice *infoButton = middleColumn->Add(new Choice(ImageID("I_INFO"), new LinearLayoutParams(64, 64)));
 		infoButton->OnClick.Add([this](UI::EventParams &e) {
 			screenManager()->push(new GameScreen(gamePath_, true));
 		});
-		infoButton->SetRoundCorners();
 
 		if (System_GetPropertyBool(SYSPROP_CAN_RESTRICT_ORIENTATION)) {
 			AddRotationPicker(screenManager(), middleColumn, false);
@@ -858,8 +863,9 @@ void GamePauseScreen::CreateViews() {
 			menuButton->OnClick.Add([this, menuButton, portrait](UI::EventParams &e) {
 				ShowContextMenu(menuButton, portrait);
 			});
-			menuButton->SetRoundCorners();
 		}
+
+		middleColumn->SetRoundCorners();
 	} else {
 		playButton_ = nullptr;
 	}
@@ -870,19 +876,9 @@ void GamePauseScreen::ShowContextMenu(UI::View *menuButton, bool portrait) {
 	PopupCallbackScreen *contextMenu = new UI::PopupCallbackScreen([this, portrait](UI::ViewGroup *parent) {
 		auto di = GetI18NCategory(I18NCat::DIALOG);
 		parent->Add(new Choice(di->T("Reset"), ImageID("I_WARNING")))->OnClick.Add([this](UI::EventParams &e) {
-			std::string confirmMessage = GetConfirmExitMessage();
-			if (!confirmMessage.empty()) {
-				auto di = GetI18NCategory(I18NCat::DIALOG);
-				screenManager()->push(new UI::MessagePopupScreen(di->T("Reset"), confirmMessage, di->T("Reset"), di->T("Cancel"), [this](bool result) {
-					if (result) {
-						System_PostUIMessage(UIMessage::REQUEST_GAME_RESET);
-						FinishNextFrame(DR_BACK);  // resume
-					}
-				}));
-			} else {
-				System_PostUIMessage(UIMessage::REQUEST_GAME_RESET);
+			ConfirmAndResetGame(screenManager(), [this]() {
 				FinishNextFrame(DR_BACK);  // resume
-			}
+			});
 		});
 		auto dev = GetI18NCategory(I18NCat::DEVELOPER);
 		parent->Add(new Choice(dev->T("DevMenu"), ImageID("I_DEBUGGER")))->OnClick.Add([this](UI::EventParams &e) {
@@ -994,6 +990,38 @@ std::string GetConfirmExitMessage() {
 	}
 
 	return confirmMessage;
+}
+
+// Posts message (a reset or stop request), first asking in a popup if there's something to lose.
+static void ConfirmGameAction(ScreenManager *screenManager, std::string_view title, std::string_view button, UIMessage message, std::function<void()> onDone) {
+	const std::string confirmMessage = GetConfirmExitMessage();
+	if (confirmMessage.empty()) {
+		System_PostUIMessage(message);
+		if (onDone) {
+			onDone();
+		}
+		return;
+	}
+	auto di = GetI18NCategory(I18NCat::DIALOG);
+	screenManager->push(new UI::MessagePopupScreen(title, confirmMessage, button, di->T("Cancel"), [message, onDone](bool result) {
+		if (result) {
+			System_PostUIMessage(message);
+			if (onDone) {
+				onDone();
+			}
+		}
+	}));
+}
+
+void ConfirmAndResetGame(ScreenManager *screenManager, std::function<void()> onReset) {
+	auto di = GetI18NCategory(I18NCat::DIALOG);
+	ConfirmGameAction(screenManager, di->T("Reset"), di->T("Reset"), UIMessage::REQUEST_GAME_RESET, onReset);
+}
+
+void ConfirmAndStopGame(ScreenManager *screenManager) {
+	// Back to the game list, like the pause screen's Exit, so it asks the same way.
+	auto di = GetI18NCategory(I18NCat::DIALOG);
+	ConfirmGameAction(screenManager, di->T("Are you sure you want to exit?"), di->T("Exit"), UIMessage::REQUEST_GAME_STOP, nullptr);
 }
 
 void GamePauseScreen::OnExit(UI::EventParams &e) {

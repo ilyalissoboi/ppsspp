@@ -389,6 +389,8 @@ add_library(Core STATIC
 	HLE/PSPThreadContext.h
 	HLE/KUBridge.h
 	HLE/KUBridge.cpp
+	HLE/SystemCtrl.h
+	HLE/SystemCtrl.cpp
 	HLE/sceSysreg.h
 	HLE/sceSysreg.cpp
 	HLE/Plugins.h
@@ -692,7 +694,9 @@ add_library(Core STATIC
 	Util/AudioFormat.cpp
 	Util/AudioFormat.h
 	Util/MemStick.cpp
+	Util/StorageTest.cpp
 	Util/MemStick.h
+	Util/StorageTest.h
 	Util/GameDB.cpp
 	Util/GameDB.h
 	Util/PathUtil.cpp

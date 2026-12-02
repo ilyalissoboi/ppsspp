@@ -43,7 +43,7 @@ struct ImageMeta {
 	bool addShadow = false;
 	// If set, the image is a generated round rect corner (see DrawBuffer::DrawRoundRect). In UI units.
 	float cornerRadius = 0.0f;
-	float cornerThickness = 0.0f;  // 0 = filled
+	float cornerThickness = 0.0f;  // 0 = filled, < 0 = inverse corner mask
 };
 
 // We add shadows to all line-art images that are used for buttons, to improve visibility.
@@ -114,6 +114,7 @@ static const ImageMeta g_uiImageIDs[] = {
 	{"I_E", true},
 	{"I_F", true},
 	{"I_FOLDER_OPEN", false},
+	{"I_MOVE_TO_FOLDER", false},
 	{"I_WARNING", false},
 	{"I_TRASHCAN", false},
 	{"I_PLUS", false},
@@ -178,6 +179,7 @@ static const ImageMeta g_uiImageIDs[] = {
 	{"I_CHAT", false},
 	{"I_UMD", false},
 	{"I_EXIT", false},
+	{"I_CANCEL", false},
 	{"I_CHEAT", false},
 	{"I_HAMBURGER", true},
 	{"I_DEVICE_ROTATION_LANDSCAPE_REV", false},
@@ -208,6 +210,8 @@ static const ImageMeta g_uiImageIDs[] = {
 	{"I_DOWNLOAD", false},
 	{"I_NETWORK", false},
 	{"I_LANGUAGE", false},
+	{"I_VR", false},
+	{"I_XMB", false},
 };
 
 static std::string PNGNameFromID(std::string_view id) {
@@ -297,7 +301,7 @@ static bool RasterizeSVG(std::string_view filename, float dpiScale, int maxTextu
 		float scale = dpiScale;
 		int maxSide = (int)(std::max(image->width, image->height) * scale);
 		if (maxTextureSize > 0 && maxSide > maxTextureSize) {
-			float newScale = (float)maxTextureSize / (float)maxSide;
+			float newScale = (float)maxTextureSize / std::max(image->width, image->height);
 			INFO_LOG(Log::G3D, "Reducing SVG scale from %0.2f to %0.2f to fit in max texture size", scale, newScale);
 			scale = newScale;
 		}
@@ -397,7 +401,9 @@ static void GenerateRoundRectCorner(Image &img, float radius, float thickness, f
 			const float dx = std::max((float)center - (x + 0.5f), 0.0f);
 			const float d = sqrtf(dx * dx + dy * dy);
 			float coverage = std::clamp(r - d + 0.5f, 0.0f, 1.0f);
-			if (t > 0.0f) {
+			if (thickness < 0.0f) {
+				coverage = 1.0f - coverage;
+			} else if (t > 0.0f) {
 				coverage -= std::clamp(r - t - d + 0.5f, 0.0f, 1.0f);
 			}
 			const u32 a = (u32)(coverage * 255.0f + 0.5f);

@@ -474,6 +474,7 @@
     <ClCompile Include="HLE\AtracCtx.cpp" />
     <ClCompile Include="HLE\AtracCtx2.cpp" />
     <ClCompile Include="HLE\KUBridge.cpp" />
+    <ClCompile Include="HLE\SystemCtrl.cpp" />
     <ClCompile Include="HLE\sceSysreg.cpp" />
     <ClCompile Include="HLE\NetInetConstants.cpp" />
     <ClCompile Include="HLE\Plugins.cpp" />
@@ -746,6 +747,7 @@
     <ClCompile Include="Util\GameDB.cpp" />
     <ClCompile Include="Util\GameManager.cpp" />
     <ClCompile Include="Util\MemStick.cpp" />
+    <ClCompile Include="Util\StorageTest.cpp" />
     <ClCompile Include="Util\PathUtil.cpp" />
     <ClCompile Include="Slang\SlangPaths.cpp" />
     <ClCompile Include="Slang\SlangPresetLibrary.cpp" />
@@ -861,6 +863,7 @@
     <ClInclude Include="HLE\HLEUtil.h" />
     <ClInclude Include="HLE\KernelThreadDebugInterface.h" />
     <ClInclude Include="HLE\KUBridge.h" />
+    <ClInclude Include="HLE\SystemCtrl.h" />
     <ClInclude Include="HLE\sceSysreg.h" />
     <ClInclude Include="HLE\NetInetConstants.h" />
     <ClInclude Include="HLE\Plugins.h" />
@@ -1085,6 +1088,7 @@
     <ClInclude Include="Util\GameDB.h" />
     <ClInclude Include="Util\GameManager.h" />
     <ClInclude Include="Util\MemStick.h" />
+    <ClInclude Include="Util\StorageTest.h" />
     <ClInclude Include="Util\PathUtil.h" />
     <ClInclude Include="Slang\SlangPaths.h" />
     <ClInclude Include="Slang\SlangPresetLibrary.h" />

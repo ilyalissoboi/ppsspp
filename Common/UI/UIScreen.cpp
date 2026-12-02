@@ -130,7 +130,7 @@ void UIScreen::deviceRestored(Draw::DrawContext *draw) {
 }
 
 Bounds UIScreen::GetLayoutBounds(UIContext &dc) const {
-	return dc.GetLayoutBounds(LayoutMode(), UseImmersiveMode());
+	return dc.GetLayoutBounds(LayoutMode(), UseImmersiveMode(), ReserveHiddenNavBar());
 }
 
 // On TVs and big monitors, controls out at the edges are hard to see and far apart. Grows with the
@@ -151,7 +151,7 @@ static float LargeScreenInset() {
 
 Bounds UIScreen::GetContentBounds(const UIContext &dc) const {
 	const UI::Margins margins = RootMargins();
-	Bounds bounds = dc.GetLayoutBounds(LayoutMode(), UseImmersiveMode());
+	Bounds bounds = dc.GetLayoutBounds(LayoutMode(), UseImmersiveMode(), ReserveHiddenNavBar());
 	bounds.x += margins.left;
 	bounds.y += margins.top;
 	bounds.w -= margins.horiz();
@@ -222,6 +222,11 @@ void UIScreen::TriggerFinish(DialogResult result) {
 bool UIDialogScreen::key(const KeyInput &key) {
 	bool retval = UIScreen::key(key);
 	if (!retval && (key.flags & KeyInputFlags::DOWN) && UI::IsEscapeKey(key)) {
+		if (key.flags & KeyInputFlags::IS_REPEAT) {
+			// A held back key closes one dialog, not every one it repeats into (like the pause
+			// screen it just opened).
+			return true;
+		}
 		if (finished_) {
 			ERROR_LOG(Log::System, "Screen already finished");
 		} else if (!firstFrame_) {
@@ -232,13 +237,6 @@ bool UIDialogScreen::key(const KeyInput &key) {
 		return true;
 	}
 	return retval;
-}
-
-void UIDialogScreen::sendMessage(UIMessage message, const char *value) {
-	Screen *screen = screenManager()->dialogParent(this);
-	if (screen) {
-		screen->sendMessage(message, value);
-	}
 }
 
 UIDialogScreen::~UIDialogScreen() {

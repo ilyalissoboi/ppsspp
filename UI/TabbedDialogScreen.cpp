@@ -28,7 +28,7 @@ void UITabbedBaseDialogScreen::AddTab(const char *tag, std::string_view title, I
 			scroll = new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, FILL_PARENT));
 			scroll->SetTag(tag);
 		}
-		LinearLayout *contents = new LinearLayoutList(ORIENT_VERTICAL, new LinearLayoutParams(Margins(0, 0, 8, 0)));
+		LinearLayout *contents = new LinearLayoutList(ORIENT_VERTICAL, new LinearLayoutParams(Margins(0)));
 		contents->SetSpacing(0);
 
 		if (dialogFlags & TabDialogFlags::AddAutoTitles) {
@@ -89,6 +89,7 @@ void UITabbedBaseDialogScreen::CreateViews() {
 			tabHolderFlags |= TabHolderFlags::VerticalShowIcons;
 		}
 		tabHolder_ = new TabHolder(ORIENT_VERTICAL, 300, tabHolderFlags, nullptr, nullptr);
+		tabHolder_->SetPadding(UI::Margins(12, 0, 0, 0));
 		CreateExtraButtons(tabHolder_->Container(), 10);
 		tabHolder_->AddBack(this);
 		root_ = tabHolder_;
@@ -110,6 +111,9 @@ void UITabbedBaseDialogScreen::CreateViews() {
 			*currentTabSetting_ = e.a;
 		}
 		TabChanged(e.a);
+	});
+	tabHolder_->OnReselectTab.Add([this](UI::EventParams &e) {
+		TabReselected(e.a);
 	});
 
 	int initialTab = InitialTab();

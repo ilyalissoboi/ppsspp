@@ -5,10 +5,6 @@
 #include "Common/GPU/OpenGL/GLFeatures.h"
 #include "Common/GPU/OpenGL/DataFormatGL.h"
 #include "Common/Math/math_util.h"
-#include "Common/VR/PPSSPPVR.h"
-#ifdef __LIBRETRO__
-#include "libretro/LibretroVR.h"
-#endif
 
 #include "Common/Log.h"
 #include "Common/LogReporting.h"
@@ -126,9 +122,9 @@ static std::string GetInfoLog(GLuint name, Getiv getiv, GetLog getLog) {
 	return infoLog;
 }
 
-void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool skipGLCalls) {
-	if (skipGLCalls) {
-		// Some bookkeeping still needs to be done.
+void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool dryRun) {
+	if (dryRun) {
+		// Steps that will never run (left over at shutdown): only free what they own.
 		for (size_t i = 0; i < steps.size(); i++) {
 			const GLRInitStep &step = steps[i];
 			switch (step.stepType) {
@@ -156,14 +152,8 @@ void GLQueueRunner::RunInitSteps(const FastVec<GLRInitStep> &steps, bool skipGLC
 				}
 				break;
 			}
-			case GLRInitStepType::CREATE_PROGRAM:
-			{
-				WARN_LOG(Log::G3D, "CREATE_PROGRAM found with skipGLCalls, not good");
-				break;
-			}
 			case GLRInitStepType::CREATE_SHADER:
 			{
-				WARN_LOG(Log::G3D, "CREATE_SHADER found with skipGLCalls, not good");
 				delete[] step.create_shader.code;
 				break;
 			}
@@ -675,11 +665,8 @@ retry_depth:
 	currentReadHandle_ = fbo->handle;
 }
 
-void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &frameData, bool skipGLCalls, bool keepSteps, bool useVR) {
-	if (skipGLCalls) {
-		if (keepSteps) {
-			return;
-		}
+void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &frameData, bool dryRun) {
+	if (dryRun) {
 		// Dry run
 		for (size_t i = 0; i < steps.size(); i++) {
 			const GLRStep &step = *steps[i];
@@ -695,9 +682,6 @@ void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &f
 								delete[] c.texture_subimage.data;
 							}
 						}
-						break;
-					case GLRRenderCommand::UNIFORMSTEREOMATRIX:
-						delete[] c.uniformStereoMatrix4.mData;
 						break;
 					default:
 						break;
@@ -716,66 +700,6 @@ void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &f
 		}
 		return;
 	}
-
-#ifdef __LIBRETRO__
-	if (Libretro::VRActive()) {
-		// Keep framebuffer history per eye, including display buffers from earlier frames.
-		// Resolve before rendering: creating a target changes GL bindings.
-		auto resolve = [&](GLRFramebuffer *&fb) {
-			if (!fb) {
-				return;
-			}
-			if (!fb->vrRight) {
-				fb->vrRight = new GLRFramebuffer(caps_, fb->width, fb->height, fb->z_stencil_, fb->Tag());
-				GLRInitStep init{GLRInitStepType::CREATE_FRAMEBUFFER};
-				init.create_framebuffer.framebuffer = fb->vrRight;
-				InitCreateFramebuffer(init);
-			}
-			if (fb->vrGeneration != Libretro::VRGeneration()) {
-				fbo_bind_fb_target(true, fb->handle);
-				fbo_bind_fb_target(false, fb->vrRight->handle);
-				glDisable(GL_SCISSOR_TEST);
-				GLbitfield mask = GL_COLOR_BUFFER_BIT;
-				if (fb->z_stencil_) {
-					mask |= GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
-				}
-				glBlitFramebuffer(0, 0, fb->width, fb->height, 0, 0, fb->width, fb->height, mask, GL_NEAREST);
-				if (scissorTestOn_) {
-					glEnable(GL_SCISSOR_TEST);
-				}
-				fb->vrGeneration = Libretro::VRGeneration();
-			}
-			if (!keepSteps) {
-				fb = fb->vrRight;
-			}
-		};
-		for (auto step : steps) {
-			switch (step->stepType) {
-			case GLRStepType::RENDER:
-				resolve(step->render.framebuffer);
-				for (auto &command : step->commands) {
-					if (command.cmd == GLRRenderCommand::BIND_FB_TEXTURE) {
-						resolve(command.bind_fb_texture.framebuffer);
-					}
-				}
-				break;
-			case GLRStepType::COPY:
-				resolve(step->copy.src);
-				resolve(step->copy.dst);
-				break;
-			case GLRStepType::BLIT:
-				resolve(step->blit.src);
-				resolve(step->blit.dst);
-				break;
-			case GLRStepType::READBACK:
-				resolve(step->readback.src);
-				break;
-			default:
-				break;
-			}
-		}
-	}
-#endif
 
 	size_t totalRenderCount = 0;
 	for (auto &step : steps) {
@@ -809,12 +733,7 @@ void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &f
 		case GLRStepType::RENDER:
 			renderCount++;
 			profiler_.Begin("RenderPass %s", step.tag);
-			if (IsVREnabled()) {
-				PreprocessStepVR(&step);
-				PerformRenderPass(step, renderCount == 1, renderCount == totalRenderCount, frameData.profile);
-			} else {
-				PerformRenderPass(step, renderCount == 1, renderCount == totalRenderCount, frameData.profile);
-			}
+			PerformRenderPass(step, renderCount == 1, renderCount == totalRenderCount, frameData.profile);
 			profiler_.End();
 			break;
 		case GLRStepType::COPY:
@@ -840,7 +759,7 @@ void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &f
 		case GLRStepType::RENDER_SKIP:
 			break;
 		case GLRStepType::NATIVE_CALLBACK:
-			PerformCallback(step, keepSteps);
+			PerformCallback(step);
 			break;
 		default:
 			Crash();
@@ -854,12 +773,10 @@ void GLQueueRunner::RunSteps(const std::vector<GLRStep *> &steps, GLFrameData &f
 		if (frameData.profile.enabled) {
 			frameData.profile.passesString += StepToString(step);
 		}
-		if (!keepSteps) {
-			if (step.stepType == GLRStepType::NATIVE_CALLBACK && step.callback.fn) {
-				delete step.callback.fn;
-			}
-			delete steps[i];
+		if (step.stepType == GLRStepType::NATIVE_CALLBACK && step.callback.fn) {
+			delete step.callback.fn;
 		}
+		delete steps[i];
 	}
 
 	CHECK_GL_ERROR_IF_DEBUG();
@@ -901,7 +818,7 @@ void GLQueueRunner::PerformBlit(const GLRStep &step) {
 	}
 }
 
-void GLQueueRunner::PerformCallback(GLRStep &step, bool keepSteps) {
+void GLQueueRunner::PerformCallback(GLRStep &step) {
 	CHECK_GL_ERROR_IF_DEBUG();
 	GLRNativeCallbackFn *fn = step.callback.fn;
 	if (!fn)
@@ -909,10 +826,8 @@ void GLQueueRunner::PerformCallback(GLRStep &step, bool keepSteps) {
 	GLRNativeCallbackInfo info{ step.callback.src, step.callback.dst };
 	(*fn)(info);
 	RestoreBaselineStateAfterCallback();
-	if (!keepSteps) {
-		delete step.callback.fn;
-		step.callback.fn = nullptr;
-	}
+	delete step.callback.fn;
+	step.callback.fn = nullptr;
 	CHECK_GL_ERROR_IF_DEBUG();
 }
 
@@ -1303,28 +1218,6 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
 			CHECK_GL_ERROR_IF_DEBUG();
 			break;
 		}
-		case GLRRenderCommand::UNIFORMSTEREOMATRIX:
-		{
-			_dbg_assert_(curProgram);
-			int loc = c.uniformStereoMatrix4.loc ? *c.uniformStereoMatrix4.loc : -1;
-			if (c.uniformStereoMatrix4.name) {
-				loc = curProgram->GetUniformLoc(c.uniformStereoMatrix4.name);
-			}
-			if (loc >= 0) {
-				if (GetVRFBOIndex() == 0) {
-					glUniformMatrix4fv(loc, 1, false, c.uniformStereoMatrix4.mData);
-				} else {
-					glUniformMatrix4fv(loc, 1, false, c.uniformStereoMatrix4.mData + 16);
-				}
-			}
-			if (GetVRFBOIndex() == 1 || GetVRPassesCount() == 1) {
-				// Only delete the data if we're rendering the only or the second eye.
-				// If we delete during the first eye, we get a use-after-free or double delete.
-				delete[] c.uniformStereoMatrix4.mData;
-			}
-			CHECK_GL_ERROR_IF_DEBUG();
-			break;
-		}
 		case GLRRenderCommand::UNIFORMMATRIX:
 		{
 			_dbg_assert_(curProgram);
@@ -1416,19 +1309,35 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
 		case GLRRenderCommand::DRAW:
 		{
 			GLRInputLayout *layout = c.draw.inputLayout;
+			if (attrMask != layout->semanticsMask_) {
+				EnableDisableVertexArrays(attrMask, layout->semanticsMask_);
+				attrMask = layout->semanticsMask_;
+			}
+			// Stream 1 first, so stream 0 is left bound.
+			if (layout->stride1) {
+				_dbg_assert_(c.draw.vertexBuffer1 && !c.draw.vertexBuffer1->Mapped());
+				GLuint buf1 = c.draw.vertexBuffer1->buffer_;
+				if (buf1 != curArrayBuffer) {
+					glBindBuffer(GL_ARRAY_BUFFER, buf1);
+					curArrayBuffer = buf1;
+				}
+				for (const auto &entry : layout->entries) {
+					if (entry.stream == 1) {
+						glVertexAttribPointer(entry.location, entry.count, entry.type, entry.normalized, layout->stride1, (const void *)(c.draw.vertexOffset1 + entry.offset));
+					}
+				}
+			}
 			GLuint buf = c.draw.vertexBuffer->buffer_;
 			_dbg_assert_(!c.draw.vertexBuffer->Mapped());
 			if (buf != curArrayBuffer) {
 				glBindBuffer(GL_ARRAY_BUFFER, buf);
 				curArrayBuffer = buf;
 			}
-			if (attrMask != layout->semanticsMask_) {
-				EnableDisableVertexArrays(attrMask, layout->semanticsMask_);
-				attrMask = layout->semanticsMask_;
-			}
 			for (size_t i = 0; i < layout->entries.size(); i++) {
 				auto &entry = layout->entries[i];
-				glVertexAttribPointer(entry.location, entry.count, entry.type, entry.normalized, layout->stride, (const void *)(c.draw.vertexOffset + entry.offset));
+				if (entry.stream == 0) {
+					glVertexAttribPointer(entry.location, entry.count, entry.type, entry.normalized, layout->stride, (const void *)(c.draw.vertexOffset + entry.offset));
+				}
 			}
 			if (c.draw.indexBuffer) {
 				GLuint buf = c.draw.indexBuffer->buffer_;
@@ -1543,11 +1452,6 @@ void GLQueueRunner::PerformRenderPass(const GLRStep &step, bool first, bool last
 			int alignment;
 			Thin3DFormatToGLFormatAndType(c.texture_subimage.format, internalFormat, format, type, alignment);
 			glTexSubImage2D(tex->target, c.texture_subimage.level, c.texture_subimage.x, c.texture_subimage.y, c.texture_subimage.width, c.texture_subimage.height, format, type, c.texture_subimage.data);
-#ifdef __LIBRETRO__
-			if (Libretro::RetainVRCommands()) {
-				break;
-			}
-#endif
 			if (c.texture_subimage.allocType == GLRAllocType::ALIGNED) {
 				FreeAlignedMemory(c.texture_subimage.data);
 			} else if (c.texture_subimage.allocType == GLRAllocType::NEW) {
@@ -1855,11 +1759,6 @@ void GLQueueRunner::PerformBindFramebufferAsRenderTarget(const GLRStep &pass) {
 		fbo_bind_fb_target(false, curFB_->handle);
 	} else {
 		fbo_unbind();
-#ifndef __LIBRETRO__
-		if (IsVREnabled()) {
-			BindVRFramebuffer();
-		}
-#endif
 		// Backbuffer is now bound.
 	}
 	CHECK_GL_ERROR_IF_DEBUG();
@@ -2033,9 +1932,6 @@ std::string GLQueueRunner::GetGLString(int name) const {
 }
 
 GLRFramebuffer::~GLRFramebuffer() {
-#ifdef __LIBRETRO__
-	delete vrRight;
-#endif
 	if (handle == 0 && z_stencil_buffer == 0 && z_buffer == 0 && stencil_buffer == 0)
 		return;
 
@@ -2123,7 +2019,6 @@ const char *RenderCommandToString(GLRRenderCommand cmd) {
 	case GLRRenderCommand::UNIFORM4UI: return "UNIFORM4UI";
 	case GLRRenderCommand::UNIFORM4F: return "UNIFORM4F";
 	case GLRRenderCommand::UNIFORMMATRIX: return "UNIFORMMATRIX";
-	case GLRRenderCommand::UNIFORMSTEREOMATRIX: return "UNIFORMSTEREOMATRIX";
 	case GLRRenderCommand::TEXTURESAMPLER: return "TEXTURESAMPLER";
 	case GLRRenderCommand::TEXTURELOD: return "TEXTURELOD";
 	case GLRRenderCommand::VIEWPORT: return "VIEWPORT";

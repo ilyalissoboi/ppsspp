@@ -21,6 +21,8 @@
 #include "Common/UI/Context.h"
 #include "Common/UI/ViewGroup.h"
 #include "Common/UI/IconCache.h"
+#include "Common/UI/Notice.h"
+#include "Common/UI/PopupScreens.h"
 #include "Common/UI/ScrollView.h"
 #include "Common/UI/ScreenManager.h"
 #include "Common/Render/DrawBuffer.h"
@@ -37,11 +39,10 @@
 #include "UI/EmuScreen.h"
 #include "UI/Store.h"
 
-const char *storeBaseUrlHttp = "http://store.ppsspp.org/";
-const char *storeBaseUrlHttps = "https://store.ppsspp.org/";
-
 static std::string StoreBaseUrl() {
-	return System_GetPropertyBool(SYSPROP_SUPPORTS_HTTPS) ? storeBaseUrlHttps : storeBaseUrlHttp;
+	const char *scheme = System_GetPropertyBool(SYSPROP_SUPPORTS_HTTPS) ? "https://" : "http://";
+	const char *host = g_Config.bDevStore ? "dev-store.ppsspp.org/" : "store.ppsspp.org/";
+	return std::string(scheme) + host;
 }
 
 // baseUrl is assumed to have a trailing slash, and not contain any subdirectories.
@@ -184,8 +185,8 @@ private:
 // This is a "details" view of a game. Lets you install it.
 class ProductView : public UI::LinearLayout {
 public:
-	ProductView(const StoreEntry &entry)
-		: LinearLayout(ORIENT_VERTICAL), entry_(entry) {
+	ProductView(const StoreEntry &entry, ScreenManager *screenManager)
+		: LinearLayout(ORIENT_VERTICAL), entry_(entry), screenManager_(screenManager) {
 		CreateViews();
 	}
 
@@ -205,6 +206,7 @@ private:
 	std::string DownloadURL() const;
 
 	StoreEntry entry_;
+	ScreenManager *screenManager_;
 	UI::Button *uninstallButton_ = nullptr;
 	UI::Button *installButton_ = nullptr;
 	UI::Button *launchButton_ = nullptr;
@@ -230,24 +232,26 @@ void ProductView::CreateViews() {
 	if (!wasInstalled_) {
 		launchButton_ = nullptr;
 		LinearLayout *progressDisplay = new LinearLayout(ORIENT_HORIZONTAL);
-		installButton_ = progressDisplay->Add(new Button(st->T("Install")));
+		installButton_ = progressDisplay->Add(new Button(st->T("Install"), ImageID("I_DOWNLOAD")));
 		installButton_->OnClick.Handle(this, &ProductView::OnInstall);
 		uninstallButton_ = nullptr;
 
 		Add(progressDisplay);
 	} else {
 		installButton_ = nullptr;
-		launchButton_ = new Button(st->T("Launch Game"));
+		launchButton_ = new Button(st->T("Launch Game"), ImageID("I_PLAY"));
 		launchButton_->OnClick.Handle(this, &ProductView::OnLaunchClick);
 		Add(launchButton_);
-		uninstallButton_ = new Button(st->T("Uninstall"));
-		Add(uninstallButton_)->OnClick.Add([=](UI::EventParams &e) {
-			g_GameManager.UninstallGameOnThread(entry_.file);
+		uninstallButton_ = new Button(st->T("Uninstall"), ImageID("I_TRASHCAN"));
+		Add(uninstallButton_)->OnClick.Add([this, st](UI::EventParams &e) {
+			UI::ConfirmAction(screenManager_, st->T("Uninstall"), [file = entry_.file] {
+				g_GameManager.UninstallGameOnThread(file);
+			});
 		});
 		// Add(new TextView(st->T("Installed")));  // Not really needed
 	}
 
-	cancelButton_ = Add(new Button(di->T("Cancel")));
+	cancelButton_ = Add(new Button(di->T("Cancel"), ImageID("I_CANCEL")));
 	cancelButton_->OnClick.Handle(this, &ProductView::OnCancel);
 	cancelButton_->SetVisibility(isDownloading ? V_VISIBLE : V_GONE);
 
@@ -264,13 +268,14 @@ void ProductView::CreateViews() {
 	Add(new TextView(StringFromFormat("%s: %.2f %s", st->T_cstr("Size"), size, st->T_cstr("MB"))));
 
 	if (!entry_.license.empty()) {
-		LinearLayout *horiz = Add(new LinearLayout(ORIENT_HORIZONTAL));
-		horiz->Add(new TextView(StringFromFormat("%s: %s", st->T_cstr("License"), entry_.license.c_str()), new LinearLayoutParams(0.0, Gravity::G_VCENTER)));
-		horiz->Add(new Button(di->T("More info"), new LinearLayoutParams(0.0, Gravity::G_VCENTER)))->OnClick.Add([this](UI::EventParams) {
+		Add(new TextView(StringFromFormat("%s: %s", st->T_cstr("License"), entry_.license.c_str()), new LinearLayoutParams(0.0, Gravity::G_VCENTER)));
+		Button *infoButton = Add(new Button(di->T("More info"), ImageID("I_INFO"), new LinearLayoutParams(0.0, Gravity::G_VCENTER)));
+		infoButton->OnClick.Add([this](UI::EventParams) {
 			std::string url = StringFromFormat("https://www.ppsspp.org/docs/reference/homebrew-store-distribution/#%s", entry_.file.c_str());
 			System_LaunchUrl(LaunchUrlType::BROWSER_URL, url.c_str());
 		});
 	}
+
 	if (!entry_.websiteURL.empty()) {
 		// Display in a few different ways depending on the URL
 		size_t slashes = std::count(entry_.websiteURL.begin(), entry_.websiteURL.end(), '/');
@@ -287,10 +292,12 @@ void ProductView::CreateViews() {
 			// Fall back
 			buttonText = st->T("Website");
 		}
-		Add(new Button(buttonText))->OnClick.Add([this](UI::EventParams) {
+		Button *linkButton = Add(new Button(buttonText));
+		linkButton->OnClick.Add([this](UI::EventParams) {
 			System_LaunchUrl(LaunchUrlType::BROWSER_URL, entry_.websiteURL.c_str());
 		});
 	}
+	SetRoundCorners();
 }
 
 void ProductView::Update() {
@@ -448,7 +455,9 @@ void StoreScreen::ParseListing(const std::string &json) {
 			// (Path::operator/ does no ".." normalization); on platforms/builds where
 			// the store index isn't fetched over HTTPS, a MITM'd or compromised
 			// response could otherwise point "launch" at an arbitrary host path.
-			if (HasParentDirComponent(file))
+			// It's also uninstalled (deleted recursively) by name, so "." or "/" would be the
+			// whole GAME directory.
+			if (HasParentDirComponent(file) || !IsSafePathComponent(file))
 				continue;
 			e.file = file;
 			entries_.push_back(e);
@@ -470,6 +479,7 @@ void StoreScreen::CreateDialogViews(UI::ViewGroup *parent) {
 	if (connectionError_ || loading_) {
 		auto st = GetI18NCategory(I18NCat::STORE);
 		content = new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, FILL_PARENT, 1.0f));
+
 		content->Add(new TextView(loading_ ? std::string(st->T("Loading...")) : StringFromFormat("%s: %d", st->T_cstr("Connection Error"), resultCode_)));
 		if (!loading_) {
 			content->Add(new Button(di->T("Retry")))->OnClick.Handle(this, &StoreScreen::OnRetry);
@@ -479,14 +489,15 @@ void StoreScreen::CreateDialogViews(UI::ViewGroup *parent) {
 		productPanel_ = nullptr;
 	} else {
 		content = new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, FILL_PARENT, 1.0f));
-		ScrollView *leftScroll = new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(WRAP_CONTENT, FILL_PARENT, 0.4f));
+		ScrollView *leftScroll = content->Add(new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(WRAP_CONTENT, FILL_PARENT, 0.4f)));
 		leftScroll->SetTag("StoreMainList");
-		content->Add(leftScroll);
-		scrollItemView_ = new LinearLayoutList(ORIENT_VERTICAL, new LayoutParams(FILL_PARENT, WRAP_CONTENT));
-		leftScroll->Add(scrollItemView_);
+
+		ChoiceGroup *scrollItemList = leftScroll->Add(new ChoiceGroup());
+		scrollItemView_ = scrollItemList;
+		scrollItemList->SetPadding(Margins(12, 0, 0, 0));
 
 		for (size_t i = 0; i < entries_.size(); i++) {
-			scrollItemView_->Add(new ProductItemView(entries_[i]))->OnClick.Handle(this, &StoreScreen::OnGameSelected);
+			scrollItemList->Add(new ProductItemView(entries_[i]))->OnClick.Handle(this, &StoreScreen::OnGameSelected);
 		}
 
 		// TODO: Similar apps, etc etc
@@ -496,7 +507,7 @@ void StoreScreen::CreateDialogViews(UI::ViewGroup *parent) {
 
 		ProductItemView *selectedItem = GetSelectedItem();
 		if (selectedItem) {
-			ProductView *productView = new ProductView(selectedItem->GetEntry());
+			ProductView *productView = new ProductView(selectedItem->GetEntry(), screenManager());
 			productView->OnClickLaunch.Handle(this, &StoreScreen::OnGameLaunch);
 			productPanel_->Add(productView);
 
@@ -505,13 +516,17 @@ void StoreScreen::CreateDialogViews(UI::ViewGroup *parent) {
 			lastSelectedName_.clear();
 		}
 	}
+	if (g_Config.bDevStore) {
+		parent->Add(new NoticeView(NoticeLevel::WARN, "Developer store", ""));
+	}
 	parent->Add(content);
 }
 
 ProductItemView *StoreScreen::GetSelectedItem() {
 	for (int i = 0; i < scrollItemView_->GetNumSubviews(); ++i) {
-		ProductItemView *item = static_cast<ProductItemView *>(scrollItemView_->GetViewByIndex(i));
+		ProductItemView *item = dynamic_cast<ProductItemView *>(scrollItemView_->GetViewByIndex(i));
 		if (!item) {
+			ERROR_LOG(Log::UI, "StoreScreen: Scroll item is not a ProductItemView");
 			continue;
 		}
 		if (item->GetEntry().name == lastSelectedName_)
@@ -527,7 +542,7 @@ void StoreScreen::OnGameSelected(UI::EventParams &e) {
 		return;
 
 	productPanel_->Clear();
-	ProductView *productView = new ProductView(item->GetEntry());
+	ProductView *productView = new ProductView(item->GetEntry(), screenManager());
 	productView->OnClickLaunch.Handle(this, &StoreScreen::OnGameLaunch);
 	productPanel_->Add(productView);
 

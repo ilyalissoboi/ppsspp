@@ -22,12 +22,16 @@
 #include <cstring>
 #include <memory>
 #include "Common/GPU/thin3d.h"
+#include "Common/GPU/ShaderWriter.h"
 
 #include "Common/System/Display.h"
 #include "Common/System/System.h"
 #include "Common/System/OSD.h"
 #include "Common/File/VFS/VFS.h"
 #include "Common/VR/PPSSPPVR.h"
+#ifdef __LIBRETRO__
+#include "libretro/LibretroVR.h"
+#endif
 #include "Common/Math/geom2d.h"
 #include "Common/Log.h"
 #include "Common/TimeUtil.h"
@@ -598,6 +602,30 @@ void PresentationCommon::CreateDeviceObjects() {
 	texColor_ = CreatePipeline({ draw_->GetVshaderPreset(VS_TEXTURE_COLOR_2D), draw_->GetFshaderPreset(FS_TEXTURE_COLOR_2D) }, false, &vsTexColBufDesc);
 	texColorRBSwizzle_ = CreatePipeline({ draw_->GetVshaderPreset(VS_TEXTURE_COLOR_2D), draw_->GetFshaderPreset(FS_TEXTURE_COLOR_2D_RB_SWIZZLE) }, false, &vsTexColBufDesc);
 	texColorBlend_ = CreatePipeline({ draw_->GetVshaderPreset(VS_TEXTURE_COLOR_2D), draw_->GetFshaderPreset(FS_TEXTURE_COLOR_2D) }, false, &vsTexColBufDesc, true);
+	if (IsVREnabled() && lang_ == GLSL_VULKAN && draw_->GetDeviceCaps().multiViewSupported) {
+		// FS_TEXTURE_COLOR_2D, sampling the layer of the eye being drawn.
+		static const VaryingDef varyings[] = {
+			{ "vec4", "oColor0", SEM_COLOR0, 0, "lowp" },
+			{ "vec2", "oTexCoord0", SEM_TEXCOORD0, 1, "highp" },
+		};
+		static const SamplerDef samplers[] = {
+			{ 0, "tex", SamplerFlags::ARRAY_ON_VULKAN },
+		};
+		char code[2048];
+		ShaderWriter writer(code, draw_->GetShaderLanguageDesc(), ShaderStage::Fragment, Slice<const char *>::empty(), ShaderWriterFlags::FS_AUTO_STEREO);
+		writer.DeclareSamplers(samplers);
+		writer.BeginFSMain(Slice<UniformDef>::empty(), varyings);
+		writer.C("vec4 col = ");
+		writer.SampleTexture2D("tex", "oTexCoord0");
+		writer.C(" * oColor0;\n");
+		writer.C("col.rgb *= oColor0.a;\n");
+		writer.EndFSMain("col");
+		ShaderModule *fs = draw_->CreateShaderModule(ShaderStage::Fragment, lang_, (const uint8_t *)code, strlen(code), "present_stereo");
+		if (fs) {
+			texColorStereo_ = CreatePipeline({ draw_->GetVshaderPreset(VS_TEXTURE_COLOR_2D), fs }, false, &vsTexColBufDesc);
+			fs->Release();
+		}
+	}
 	overlayVdata_ = draw_->CreateBuffer(sizeof(Vertex) * 4, BufferUsageFlag::DYNAMIC | BufferUsageFlag::VERTEXDATA);
 	// Not resetting restorePostShader_: after a device loss, BeginFrame uses it to bring the post-shader back.
 }
@@ -623,6 +651,7 @@ static void DoReleaseVector(std::vector<T *> &list) {
 void PresentationCommon::DestroyDeviceObjects() {
 	DoRelease(texColor_);
 	DoRelease(texColorRBSwizzle_);
+	DoRelease(texColorStereo_);
 	DoRelease(texColorBlend_);
 	DoRelease(overlayVdata_);
 	DoRelease(overlayTexture_);
@@ -698,6 +727,15 @@ void PresentationCommon::SourceFramebuffer(Draw::Framebuffer *fb, int bufferWidt
 	srcHeight_ = bufferHeight;
 }
 
+bool PresentationCommon::UseVRStereoSource() const {
+#ifdef __LIBRETRO__
+	if (lang_ == GLSL_VULKAN && Libretro::VRActive()) {
+		return true;
+	}
+#endif
+	return texColorStereo_ && !srcTexture_ && srcFramebuffer_ && srcFramebuffer_->Layers() > 1;
+}
+
 // Return value is if stereo binding succeeded.
 bool PresentationCommon::BindSource(int binding, bool bindStereo) {
 	if (srcTexture_) {
@@ -739,8 +777,10 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config, 
 
 	bool useNearest = flags & OutputFlags::NEAREST;
 	bool useStereo = gstate_c.Use(GPU_USE_SIMPLE_STEREO_PERSPECTIVE) && stereoPipeline_ != nullptr;  // TODO: Also check that the backend has support for it.
+	// Post shaders output one layer, which would show the left eye's view to both.
+	const bool vrStereo = UseVRStereoSource();
 
-	const bool usePostShader = usePostShader_ && !useStereo && !(flags & (OutputFlags::RB_SWIZZLE | OutputFlags::NO_POST_SHADER));
+	const bool usePostShader = usePostShader_ && !useStereo && !vrStereo && !(flags & (OutputFlags::RB_SWIZZLE | OutputFlags::NO_POST_SHADER));
 	const bool isFinalAtOutputResolution = usePostShader && postShaderFramebuffers_.size() < postShaderPipelines_.size();
 	int lastWidth = srcWidth_;
 	int lastHeight = srcHeight_;
@@ -835,6 +875,12 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config, 
 		}
 	}
 
+#ifdef __LIBRETRO__
+	for (int i = 0; i < 4; ++i) {
+		vrUV_[i][0] = verts[i].u;
+		vrUV_[i][1] = verts[i].v;
+	}
+#endif
 	if (isFinalAtOutputResolution || useStereo) {
 		// In this mode, we ignore the output's rotation matrix. Apply manually.
 		if (output.rotation != DisplayRotation::ROTATE_0) {
@@ -938,8 +984,11 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config, 
 			performShaderPass(shaderInfo, postShaderFramebuffer, postShaderPipeline, vertOffset);
 		}
 
-		if (isFinalAtOutputResolution && postShaderInfo_.back().isUpscalingFilter)
+		if (isFinalAtOutputResolution && postShaderInfo_.back().isUpscalingFilter) {
 			useNearest = true;
+			// CopyToOutput runs the final pass, and picks its sampler from these.
+			outputFlags_ |= OutputFlags::NEAREST;
+		}
 	} else {
 		// Only need to update the first four verts, the rest are unused.
 		draw_->UpdateBuffer(vdata_, (const uint8_t *)verts, 0, postVertsOffset, Draw::UPDATE_DISCARD);
@@ -1029,11 +1078,103 @@ void PresentationCommon::DrawOverlay(const OverlayLayout &layout, const OutputPa
 	draw_->Draw(4, 0);
 }
 
+#ifdef __LIBRETRO__
+void PresentationCommon::CopyToLibretroVR() {
+	if (!srcFramebuffer_ && !srcTexture_) {
+		presentedThisFrame_ = true;
+		return;
+	}
+
+	const int width = PSP_CoreParameter().pixelWidth;
+	const int height = PSP_CoreParameter().pixelHeight;
+	const bool cylinder = Libretro::VRCanvasActive();
+	const int mode = (cylinder ? 2 : 0) + (srcFramebuffer_ && srcFramebuffer_->Layers() > 1 ? 1 : 0);
+
+	if (vrPresentationMode_ != mode) {
+		INFO_LOG(Log::G3D, "Libretro Vulkan VR: %s, %d source layer(s), %dx%d per eye",
+			cylinder ? "tracked cylinder" : "stereo screen", srcFramebuffer_ ? srcFramebuffer_->Layers() : 1, width, height);
+		vrPresentationMode_ = mode;
+	}
+
+	std::vector<Vertex> vertices;
+	if (cylinder) {
+		constexpr int segments = 64;
+		constexpr float pi = 3.14159265358979323846f;
+		const float canvasHeight = pi / Libretro::VRCanvasAspect();
+		const float distance = g_Config.fCanvas3DDistance / 4.0f - 1.0f;
+
+		for (int i = 0; i <= segments; ++i) {
+			const float u = (float)i / segments;
+			const float angle = (u - 0.5f) * pi;
+
+			for (int row = 0; row < 2; ++row) {
+				const float *left = vrUV_[row * 2];
+				const float *right = vrUV_[row * 2 + 1];
+				vertices.push_back({2.0f * sinf(angle), (1 - row * 2) * canvasHeight,
+					-2.0f * cosf(angle) - distance,
+					left[0] + u * (right[0] - left[0]), left[1] + u * (right[1] - left[1]), 0xFFFFFFFF});
+			}
+		}
+	}
+
+	draw_->BindPipeline((outputFlags_ & OutputFlags::RB_SWIZZLE) ? texColorRBSwizzle_ : texColor_);
+	Draw::SamplerState *sampler = (outputFlags_ & OutputFlags::NEAREST) ? samplerNearest_ : samplerLinear_;
+	draw_->BindSamplerStates(0, 1, &sampler);
+
+	for (int eye = 0; eye < 2; ++eye) {
+		if (srcFramebuffer_) {
+			draw_->BindFramebufferAsTexture(srcFramebuffer_, 0, Draw::Aspect::COLOR_BIT,
+				srcFramebuffer_->Layers() > 1 ? eye : 0);
+		} else {
+			draw_->BindTexture(0, srcTexture_);
+		}
+
+		Draw::VsTexColUB ub{};
+		if (cylinder) {
+			Libretro::GetVRCanvasMatrix(eye, ub.WorldViewProj);
+			// OpenGL clip coordinates to Vulkan (Y down, depth 0..1).
+			for (int col = 0; col < 4; ++col) {
+				ub.WorldViewProj[col * 4 + 1] *= -1.0f;
+				ub.WorldViewProj[col * 4 + 2] = (ub.WorldViewProj[col * 4 + 2] + ub.WorldViewProj[col * 4 + 3]) * 0.5f;
+			}
+		} else {
+			const OutputParams output = GetOutput();
+			memcpy(ub.WorldViewProj, output.rotMatrix.m, sizeof(ub.WorldViewProj));
+		}
+
+		draw_->UpdateDynamicUniformBuffer(&ub, sizeof(ub));
+		draw_->SetViewport({(float)(eye * width), 0.0f, (float)width, (float)height, 0.0f, 1.0f});
+		draw_->SetScissorRect(eye * width, 0, width, height);
+
+		if (cylinder) {
+			draw_->DrawUP(vertices.data(), (int)vertices.size());
+		} else {
+			draw_->BindVertexBuffer(vdata_, 0);
+			draw_->Draw(4, 0);
+		}
+	}
+
+	DoRelease(srcFramebuffer_);
+	DoRelease(srcTexture_);
+	draw_->Invalidate(InvalidationFlags::CACHED_RENDER_STATE);
+
+	presentedThisFrame_ = true;
+}
+#endif
+
 void PresentationCommon::CopyToOutput(const DisplayLayoutConfig &config) {
+#ifdef __LIBRETRO__
+	if (lang_ == GLSL_VULKAN && Libretro::VRActive()) {
+		CopyToLibretroVR();
+		return;
+	}
+	vrPresentationMode_ = -1;
+#endif
 	bool useNearest = outputFlags_ & OutputFlags::NEAREST;
 	bool useStereo = gstate_c.Use(GPU_USE_SIMPLE_STEREO_PERSPECTIVE) && stereoPipeline_ != nullptr;  // TODO: Also check that the backend has support for it.
+	const bool vrStereo = UseVRStereoSource();
 
-	const bool usePostShader = usePostShader_ && !useStereo && !(outputFlags_ & (OutputFlags::RB_SWIZZLE | OutputFlags::NO_POST_SHADER));
+	const bool usePostShader = usePostShader_ && !useStereo && !vrStereo && !(outputFlags_ & (OutputFlags::RB_SWIZZLE | OutputFlags::NO_POST_SHADER));
 	const bool isFinalAtOutputResolution = usePostShader && postShaderFramebuffers_.size() < postShaderPipelines_.size();
 	int lastWidth = srcWidth_;
 	int lastHeight = srcHeight_;
@@ -1071,6 +1212,9 @@ void PresentationCommon::CopyToOutput(const DisplayLayoutConfig &config) {
 			draw_->BindPipeline(texColor_);
 			useStereo = false;  // Otherwise we end up uploading the wrong uniforms
 		}
+	} else if (vrStereo) {
+		draw_->BindPipeline(texColorStereo_);
+		BindSource(0, true);
 	} else {
 		if (isFinalAtOutputResolution && previousFramebuffers_.empty()) {
 			pipeline = postShaderPipelines_.back();

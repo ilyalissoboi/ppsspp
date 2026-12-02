@@ -322,10 +322,28 @@ void PSPDialog::DoState(PointerWrap &p) {
 	}
 }
 
+static void (*g_utilityDialogSoundCallback)(UtilityDialogSound sound);
+
+void SetUtilityDialogSoundCallback(void (*callback)(UtilityDialogSound sound)) {
+	g_utilityDialogSoundCallback = callback;
+}
+
 void PSPDialog::UpdateButtons()
 {
 	lastButtons = __CtrlPeekButtons();
 	buttons = __CtrlReadLatch();
+
+	// As on a PSP, the dialogs tick when moving around and click when choosing. Once a frame, for
+	// what was just pressed.
+	if (g_utilityDialogSoundCallback && buttons && !IsFadingOut()) {
+		if (buttons & okButtonFlag) {
+			g_utilityDialogSoundCallback(UtilityDialogSound::CONFIRM);
+		} else if (buttons & cancelButtonFlag) {
+			g_utilityDialogSoundCallback(UtilityDialogSound::CANCEL);
+		} else if (buttons & (CTRL_UP | CTRL_DOWN | CTRL_LEFT | CTRL_RIGHT)) {
+			g_utilityDialogSoundCallback(UtilityDialogSound::CURSOR);
+		}
+	}
 }
 
 // Input is fine while fading in, but not while fading out: the choice has already been made.
@@ -397,12 +415,12 @@ void PSPDialog::DisplayButtons(int flags, std::string_view caption) {
 	}
 	if (flags & DS_BUTTON_OK) {
 		std::string_view text = useCaption ? safeCaption : di->T("Enter");
-		PPGeDrawImage(okButtonImg, x2, 256, 11.5f, 11.5f, textStyle);
+		PPGeDrawImage(okButtonImg, x2, 254, 11.5f, 11.5f, textStyle);
 		PPGeDrawText(text, x2 + 14.5f, 252, textStyle);
 	}
 	if (flags & DS_BUTTON_CANCEL) {
 		std::string_view text = useCaption ? safeCaption : di->T("Back");
-		PPGeDrawImage(cancelButtonImg, x1, 256, 11.5f, 11.5f, textStyle);
+		PPGeDrawImage(cancelButtonImg, x1, 254, 11.5f, 11.5f, textStyle);
 		PPGeDrawText(text, x1 + 14.5f, 252, textStyle);
 	}
 }

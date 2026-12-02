@@ -89,14 +89,13 @@ static void RenderOSDProgressBar(UIContext &dc, const OnScreenDisplay::Entry &en
 		dc.FillRoundRect(background, bounds, radius);
 	}
 
-	dc.SetFontStyle(dc.GetTheme().uiFont);
 	dc.SetFontScale(1.0f, 1.0f);
 
-	dc.DrawTextShadowRect(entry.text, bounds, colorAlpha(0xFFFFFFFF, alpha), (align & FLAG_DYNAMIC_ASCII) | ALIGN_CENTER);
+	dc.DrawTextShadowRect(dc.GetTheme().uiFont, entry.text, bounds, colorAlpha(0xFFFFFFFF, alpha), (align & FLAG_DYNAMIC_ASCII) | ALIGN_CENTER);
 }
 
 static void MeasureLeaderboardTracker(UIContext &dc, const std::string &text, float *width, float *height) {
-	dc.MeasureText(dc.GetFontStyle(), 1.0f, 1.0f, text, width, height);
+	dc.MeasureText(dc.GetTheme().uiFont, 1.0f, 1.0f, text, width, height);
 	*width += 16.0f;
 	*height += 10.0f;
 }
@@ -107,9 +106,8 @@ static void RenderLeaderboardTracker(UIContext &dc, const Bounds &bounds, const 
 	UI::Drawable background = UI::Drawable(backgroundColor);
 	dc.DrawRectDropShadow(bounds, 12.0f, 0.7f * alpha);
 	dc.FillRoundRect(background, bounds, dc.GetTheme().choiceRoundRadius * 0.75f);
-	dc.SetFontStyle(dc.GetTheme().uiFont);
 	dc.SetFontScale(1.0f, 1.0f);
-	dc.DrawTextShadowRect(text, bounds.Inset(5.0f, 5.0f), colorAlpha(0xFFFFFFFF, alpha), ALIGN_VCENTER | ALIGN_HCENTER);
+	dc.DrawTextShadowRect(dc.GetTheme().uiFont, text, bounds.Inset(5.0f, 5.0f), colorAlpha(0xFFFFFFFF, alpha), ALIGN_VCENTER | ALIGN_HCENTER);
 }
 
 void OnScreenMessagesView::Draw(UIContext &dc) {
@@ -170,7 +168,6 @@ void OnScreenMessagesView::Draw(UIContext &dc) {
 	typeEdges[(size_t)OSDType::STATUS_ICON] = ScreenEdgePosition::TOP_LEFT;
 	typeEdges[(size_t)OSDType::PROGRESS_BAR] = ScreenEdgePosition::TOP_CENTER;  // These only function at the top currently, needs fixing.
 
-	dc.SetFontStyle(dc.GetTheme().uiFont);
 	dc.SetFontScale(1.0f, 1.0f);
 
 	// Indexed by the enum ScreenEdgePosition.
@@ -245,7 +242,7 @@ void OnScreenMessagesView::Draw(UIContext &dc) {
 			break;
 		}
 
-		float enterAlpha = saturatef((float)(now - entry.startTime) * fadeoutCoef);
+		float enterAlpha = saturatef((float)(now - entry.startTime) * fadeinCoef);
 		float leaveAlpha = saturatef((float)(entry.endTime - now) * fadeoutCoef);
 		float alpha = std::min(enterAlpha, leaveAlpha);
 		measuredEntry.alpha = alpha;
@@ -334,8 +331,11 @@ void OnScreenMessagesView::Draw(UIContext &dc) {
 					b.h *= scale;
 				}
 
-				float alpha = Clamp((float)(entry.endTime - now) * 4.0f, 0.0f, 1.0f);
-				RenderOSDEntry(dc, entry, b, measuredEntry.h1, measuredEntry.align, alpha, now);
+				// Fades in and out, but these show outside games too, so no typeAlpha.
+				RenderOSDEntry(dc, entry, b, measuredEntry.h1, measuredEntry.align, measuredEntry.alpha, now);
+				if (scale != 1.0f) {
+					dc.SetFontScale(1.0f, 1.0f);
+				}
 
 				switch (entry.type) {
 				case OSDType::MESSAGE_INFO:
@@ -438,6 +438,9 @@ NoticeView::NoticeView(NoticeLevel level, std::string_view text, std::string_vie
 		layoutParams_->width = UI::FILL_PARENT;
 		layoutParams_->height = UI::WRAP_CONTENT;
 	}
+	// A notice has its own background color, so it's rounded even where the parent layout never
+	// sets corners. A layout that does (like a ChoiceGroup) still overrides this.
+	roundCorners_ = RoundCorners::All;
 }
 
 void NoticeView::GetContentDimensionsBySpec(const UIContext &dc, UI::MeasureSpec horiz, UI::MeasureSpec vert, float &w, float &h) const {
