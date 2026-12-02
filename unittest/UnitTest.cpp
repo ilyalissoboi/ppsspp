@@ -4574,7 +4574,7 @@ static bool TestRetroAchievementsQueue() {
 	serverResponse.http_status_code = 200;
 	EXPECT_EQ_INT(rc_api_process_award_achievement_server_response(&awardResponse, &serverResponse), RC_OK);
 	EXPECT_EQ_INT(awardResponse.new_player_score, 1000);
-	EXPECT_EQ_INT(awardResponse.new_player_score_softcore, 50);
+	EXPECT_EQ_INT(awardResponse.new_player_score_casual, 50);
 	EXPECT_EQ_INT(awardResponse.awarded_achievement_id, 12345);
 	// Not the 0 that would make the rc_client announce mastery.
 	EXPECT_EQ_INT(awardResponse.achievements_remaining, (uint32_t)-1);

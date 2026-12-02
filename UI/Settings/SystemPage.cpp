@@ -330,16 +330,14 @@ static void BuildSaveSyncSettings(SettingsPage *page, SystemPageState *state) {
 
 	page->Bool(&g_Config.bSaveSyncEnabled, "Sync saves").OnChange(apply).EnabledFunc(available).Setup([views](View *view) {
 		views->enabled = view;
-	});
-	page->Hint({I18NCat::SYSTEM, "Save sync Tip", "Saves made on your other devices are put on the memory stick before a game starts, and yours upload as the game saves them. Uses storage you own: Amazon S3 or an S3-compatible service."});
+	}).Hint({I18NCat::SYSTEM, "Save sync Tip", "Saves made on your other devices are put on the memory stick before a game starts, and yours upload as the game saves them. Uses storage you own: Amazon S3 or an S3-compatible service."});
 
 	page->Custom("Storage", [host, apply](ViewGroup *parent) -> View * {
 		auto sy = GetI18NCategory(I18NCat::SYSTEM);
 		PopupTextInputChoice *storage = parent->Add(new StorageAddressChoice(host->PageRequesterToken(), &g_Config.sSaveSyncRemoteURI, sy->T("Storage"), "s3://bucket/folder?region=eu-west-1", 512, host->PageScreenManager()));
 		storage->OnChange.Add(apply);
 		return storage;
-	}).EnabledFunc(available);
-	page->Hint({I18NCat::SYSTEM, "Save sync storage Tip", "Bucket and folder, e.g. s3://my-saves/emusync/v1?region=eu-west-1. Use the same on every device. S3-compatible services take an endpoint: s3://bucket/folder?endpoint=https://...&region=auto"});
+	}).EnabledFunc(available).Hint({I18NCat::SYSTEM, "Save sync storage Tip", "Bucket and folder, e.g. s3://my-saves/emusync/v1?region=eu-west-1. Use the same on every device. S3-compatible services take an endpoint: s3://bucket/folder?endpoint=https://...&region=auto"});
 
 	page->Custom("Access key ID", [host, apply](ViewGroup *parent) -> View * {
 		auto sy = GetI18NCategory(I18NCat::SYSTEM);
@@ -378,8 +376,7 @@ static void BuildSaveSyncSettings(SettingsPage *page, SystemPageState *state) {
 		});
 		views->passphrase = passphrase;
 		return passphrase;
-	}).EnabledFunc(available);
-	page->Hint({I18NCat::SYSTEM, "Save sync passphrase Tip", "Optional. Encrypts your saves on this device before they upload, so the storage provider can't read them. Use the same passphrase on every device. It can't be recovered."});
+	}).EnabledFunc(available).Hint({I18NCat::SYSTEM, "Save sync passphrase Tip", "Optional. Encrypts your saves on this device before they upload, so the storage provider can't read them. Use the same passphrase on every device. It can't be recovered."});
 
 	// Show displays a saved secret, e.g. to set up another device with it.
 	const auto show = [host](const char *name, std::string_view title) {

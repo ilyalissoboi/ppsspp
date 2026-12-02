@@ -315,7 +315,7 @@ static void DeferSubmission(const DeferredSubmission &sub) {
 // Hands the rc_client a successful response for a request that went in the queue instead.
 static void RespondDeferred(const DeferredSubmission &sub, rc_client_t *client, rc_client_server_callback_t callback, void *callback_data) {
 	const rc_client_user_t *user = rc_client_get_user_info(client);
-	std::string body = SynthesizeDeferredResponse(sub, user ? user->score : 0, user ? user->score_softcore : 0);
+	std::string body = SynthesizeDeferredResponse(sub, user ? user->score : 0, user ? user->score_casual : 0);
 	rc_api_server_response_t response{};
 	response.body = body.c_str();
 	response.body_length = body.size();
