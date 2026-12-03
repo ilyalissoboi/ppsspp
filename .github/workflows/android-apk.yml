@@ -1,0 +1,199 @@
+name: Generate Android APK
+
+on:
+  push:
+    tags:
+      - "v*.*"
+  pull_request:
+    branches:
+      - master
+    paths:
+      - '.github/workflows/android-apk.yml'
+      - 'android/build-librashader.sh'
+      - 'android/build.gradle.kts'
+  workflow_dispatch:
+    inputs:
+      buildVariant:
+        type: choice
+        description: 'Build Variant (signed with android/debug.keystore)'
+        required: true
+        default: 'NormalOptimized'
+        options:
+          - NormalOptimized
+          - NormalDebug
+          - VROptimized
+          - LegacyOptimized
+      release_tag:
+        type: string
+        description: 'Optional existing GitHub Release tag to attach the APK to (e.g. v1.20.4.8)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  android-apk:
+    name: Build Android APK (${{ inputs.buildVariant || 'NormalOptimized' }})
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check Valid Version Tags
+        id: valid-tags
+        shell: bash
+        run: |
+          echo "count=$(git tag -l 'v[0-9]*' | wc -l | tr -d ' ')" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch upstream tags
+        if: steps.valid-tags.outputs.count == '0'
+        shell: bash
+        run: |
+          git remote add upstream https://github.com/hrydgard/ppsspp.git || true
+          git fetch --deepen=15000 --no-recurse-submodules --tags --force upstream || exit 0
+
+      - name: Check out submodules
+        shell: bash
+        run: .github/checkout-submodules.sh
+
+      - name: Resolve Android NDK version
+        shell: bash
+        run: |
+          NDK_VER=$(sed -n 's/.*ndkVersion = "\([^"]*\)".*/\1/p' android/build.gradle.kts | head -1)
+          test -n "$NDK_VER"
+          echo "NDK_VER=$NDK_VER" >> "$GITHUB_ENV"
+
+      - name: Setup JDK
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Install Android NDK
+        shell: bash
+        run: (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VER}"
+
+      # librashader is dlopen'd at runtime, so the built .so files must be in android/src/main/jniLibs
+      # before Gradle packages the APK. Cache the finished .so files keyed on the NDK and build script.
+      - name: Cache prebuilt librashader
+        id: librashader
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            android/src/main/jniLibs/arm64-v8a/librashader.so
+            android/src/main/jniLibs/armeabi-v7a/librashader.so
+            android/src/main/jniLibs/x86_64/librashader.so
+          key: librashader-android-${{ env.NDK_VER }}-${{ hashFiles('android/build-librashader.sh') }}
+
+      - name: Setup Rust for librashader
+        if: steps.librashader.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Cache cargo-ndk
+        if: steps.librashader.outputs.cache-hit != 'true'
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-ndk*
+          key: cargo-ndk-${{ runner.os }}-${{ hashFiles('android/build-librashader.sh') }}
+
+      - name: Install cargo-ndk
+        if: steps.librashader.outputs.cache-hit != 'true'
+        shell: bash
+        run: command -v cargo-ndk >/dev/null 2>&1 || cargo install cargo-ndk
+
+      - name: Build librashader
+        if: steps.librashader.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/${NDK_VER}"
+          android/build-librashader.sh
+
+      # NormalOptimized / NormalDebug / VROptimized / LegacyOptimized all sign with android/debug.keystore.
+      - name: Assemble APK
+        shell: bash
+        env:
+          BUILD_VARIANT: ${{ inputs.buildVariant || 'NormalOptimized' }}
+        run: ./gradlew "assemble${BUILD_VARIANT}" --stacktrace
+
+      - name: Verify and package APK
+        id: package
+        shell: bash
+        env:
+          BUILD_VARIANT: ${{ inputs.buildVariant || 'NormalOptimized' }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          mapfile -t APKS < <(find android/build/outputs/apk -type f -name '*.apk')
+          if [ "${#APKS[@]}" -ne 1 ]; then
+            echo "Expected exactly 1 APK under android/build/outputs/apk, found ${#APKS[@]}:" >&2
+            printf '  %s\n' "${APKS[@]}" >&2
+            exit 1
+          fi
+          APK="${APKS[0]}"
+          echo "Built APK: $APK"
+
+          # Verify bundled native fork libraries (librashader + emusync).
+          CONTENTS=$(unzip -Z1 "$APK")
+          case "$BUILD_VARIANT" in
+            Normal*)
+              REQUIRED_LIBRA="arm64-v8a armeabi-v7a x86_64"
+              REQUIRED_EMUSYNC="arm64-v8a x86_64"
+              ;;
+            Legacy*)
+              REQUIRED_LIBRA="arm64-v8a armeabi-v7a"
+              REQUIRED_EMUSYNC="arm64-v8a"
+              ;;
+            VR*)
+              REQUIRED_LIBRA="arm64-v8a"
+              REQUIRED_EMUSYNC="arm64-v8a"
+              ;;
+          esac
+          for abi in $REQUIRED_LIBRA; do
+            grep -qx "lib/${abi}/librashader.so" <<< "$CONTENTS" || { echo "Missing lib/${abi}/librashader.so in APK" >&2; exit 1; }
+          done
+          for abi in $REQUIRED_EMUSYNC; do
+            grep -qx "lib/${abi}/libemusync.so" <<< "$CONTENTS" || { echo "Missing lib/${abi}/libemusync.so in APK" >&2; exit 1; }
+          done
+
+          # Verify APK signature (signed with android/debug.keystore).
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name apksigner | sort -V | tail -n 1)
+          test -x "$APKSIGNER"
+          "$APKSIGNER" verify --print-certs "$APK"
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="$GITHUB_REF_NAME"
+          elif [ -n "${RELEASE_TAG}" ]; then
+            VERSION="${RELEASE_TAG}"
+          else
+            VERSION=$(git describe --tags --always)
+          fi
+
+          mkdir -p releases
+          OUT="releases/PPSSPP-${VERSION}-Android.apk"
+          cp "$APK" "$OUT"
+          ls -lh "$OUT"
+          echo "apk_path=$OUT" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: PPSSPP-${{ steps.package.outputs.version }}-Android-APK
+          path: ${{ steps.package.outputs.apk_path }}
+
+      - name: Upload release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          files: ${{ steps.package.outputs.apk_path }}
