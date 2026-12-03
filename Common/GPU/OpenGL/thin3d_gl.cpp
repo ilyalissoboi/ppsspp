@@ -22,7 +22,7 @@
 
 #if PPSSPP_PLATFORM(WINDOWS)
 #include "Common/CommonWindows.h"
-#else
+#elif !PPSSPP_PLATFORM(SWITCH)
 #include <dlfcn.h>
 #endif
 
@@ -43,6 +43,9 @@ static const void *GLGetProcAddress(const char *name) {
 		p = opengl32 ? (void *)GetProcAddress(opengl32, name) : nullptr;
 	}
 	return p;
+#elif PPSSPP_PLATFORM(SWITCH)
+	// Switch has no dlfcn.h (and doesn't ship librashader).
+	return nullptr;
 #else
 #if defined(__ANDROID__) || defined(USING_EGL)
 	// Looked up rather than called directly, so building doesn't need the EGL headers (cross builds
