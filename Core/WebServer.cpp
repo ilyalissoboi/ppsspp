@@ -62,6 +62,8 @@ static WebServerFlags serverFlags;
 // See WebServerSetRequireExactPort(). Atomic because it's set from whichever thread parsed the
 // command line, and read from the server thread.
 static std::atomic<bool> serverRequireExactPort;
+// See WebServerSetLoopbackOnly().
+static std::atomic<bool> serverLoopbackOnly;
 // Set when the server is asked to stop, so a registration in progress gives up instead of making
 // shutdown wait for its timeouts. A plain bool, since that's what the HTTP client polls.
 static bool registerCancelled;
@@ -310,7 +312,10 @@ static void DiscHandler(const http::ServerRequest &request, const Path &filename
 			s64 chunklen = std::min(len - pos, (s64)CHUNK_SIZE);
 			if (fread(buf, chunklen, 1, fp) != 1)
 				break;
-			request.Out()->Push(buf, chunklen);
+			if (!request.Out()->Push(buf, chunklen)) {
+				// The client stopped reading or went away. Each failed Push already waited a while.
+				break;
+			}
 		}
 		fclose(fp);
 		delete[] buf;
@@ -679,10 +684,11 @@ static MultiPartResult HandleMultipartPart(const http::ServerRequest &request, s
 		}
 		progress.AddBytes(readBytes);
 		bytesTransferred += readBytes;
-		if (readBytes == 0 && !terminatorFound && (request.In()->AtEnd() || request.In()->HasError())) {
-			// Peer went away mid-upload (a cancelled browser upload, say). Without this the loop
-			// spins forever, which also blocks web server shutdown since it joins its threads.
-			ERROR_LOG(Log::HTTP, "Connection closed during upload of '%s'", filename.c_str());
+		// ReadBinaryUntilTerminator doesn't wait, so wait here for more data when there was none.
+		if (readBytes == 0 && !terminatorFound && !request.In()->Block()) {
+			// Peer went away mid-upload (a cancelled browser upload, say), or stopped sending. Without
+			// this the loop spins forever, which also blocks web server shutdown since it joins its threads.
+			ERROR_LOG(Log::HTTP, "Connection closed or timed out during upload of '%s'", filename.c_str());
 			if (fp) {
 				fclose(fp);
 				File::Delete(destPath);
@@ -875,7 +881,10 @@ static void WebServerThread() {
 	http->RegisterHandler("/debugger", &ForwardDebuggerRequest);
 	http->RegisterHandler("/upload_file", &HandleUploadPost);
 
-	if (!http->Listen(g_Config.iRemoteISOPort, "debugger-webserver")) {
+	auto listen = [http](int port) {
+		return serverLoopbackOnly ? http->ListenLoopback(port, "debugger-webserver") : http->Listen(port, "debugger-webserver");
+	};
+	if (!listen(g_Config.iRemoteISOPort)) {
 		if (serverRequireExactPort) {
 			// Someone asked for this specific port (--debugger=PORT) - see
 			// WebServerSetRequireExactPort(). Coming up on a different one would just look like
@@ -889,7 +898,7 @@ static void WebServerThread() {
 			UpdateStatus(ServerStatus::FINISHED);
 			return;
 		}
-		if (!http->Listen(0, "debugger-webserver")) {
+		if (!listen(0)) {
 			ERROR_LOG(Log::FileSystem, "Unable to listen on any port (debugger - webserver)");
 			UpdateStatus(ServerStatus::FINISHED);
 			return;
@@ -1038,6 +1047,10 @@ int WebServerPort() {
 
 void WebServerSetRequireExactPort(bool require) {
 	serverRequireExactPort = require;
+}
+
+void WebServerSetLoopbackOnly(bool loopbackOnly) {
+	serverLoopbackOnly = loopbackOnly;
 }
 
 bool WebServerWaitForStartup() {

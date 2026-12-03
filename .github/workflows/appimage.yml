@@ -47,7 +47,15 @@ jobs:
       CCACHE_COMPILERCHECK: content
       CCACHE_SLOPPINESS: time_macros
     steps:
-      # The pkgforge mirror often drops a download partway, so retry the whole transaction.
+      # The image is built from the distribution's own packages, but its mirrorlist starts with
+      # pkgforge's mirror of them, which can be hours behind. pacman then reads that mirror's database
+      # and installs packages built against older libraries than the image has, which fails (on
+      # aarch64, openssl 3.6.5 packages against the image's 4.1). Use the distribution's servers.
+      - name: Skip the pkgforge mirror
+        shell: bash
+        run: sed -i '/ghcr\.mirror\.archlinux\.pkgforge\.dev/s/^Server/#Server/' /etc/pacman.d/mirrorlist
+
+      # Mirrors sometimes drop a download partway, so retry the whole transaction.
       - name: Install git
         shell: bash
         run: |
@@ -105,7 +113,7 @@ jobs:
           # Debian-based
           #sudo apt-get update -y -qq
           #sudo apt-get install -q -y zsync patchelf xvfb strace
-          #sudo apt-get install -q -y libstdc++6 ffmpeg libvulkan-dev libglew-dev libsdl2-ttf-dev libsdl2-dev libasound2-dev alsa-base alsa-utils libglu1-mesa pulseaudio linux-modules-extra-$(uname -r) #build-essential #plocate
+          #sudo apt-get install -q -y libstdc++6 ffmpeg libvulkan-dev libglew-dev libsdl3-ttf-dev libsdl3-dev libasound2-dev alsa-base alsa-utils libglu1-mesa pulseaudio linux-modules-extra-$(uname -r) #build-essential #plocate
           #sudo updatedb # to update locate database
 
           # Archlinux
@@ -158,12 +166,12 @@ jobs:
             alsa-lib sndio hidapi ibus jack libdecor libgl libpulse libusb \
             libx11 libxcursor libxext libxinerama libxkbcommon libxrandr libxrender libxss libxtst \
             wayland wayland-protocols
-  
+
             echo "Installing debloated packages..."
             echo "---------------------------------------------------------------"
             wget --retry-connrefused --tries=30 "$EXTRA_PACKAGES" -O ./get-debloated-pkgs.sh
             chmod +x ./get-debloated-pkgs.sh
-            ./get-debloated-pkgs.sh --add-mesa libxml2-mini opus-mini llvm-libs-nano
+            ./get-debloated-pkgs.sh --add-mesa libxml2-mini opus-mini
 
       # librashader is dlopen'd at runtime, so it has to be built and shipped inside the AppImage or
       # slang shaders silently do nothing. The cache key covers the pinned tag, which lives in the script.
@@ -215,7 +223,7 @@ jobs:
           #clang++ --version
 
           # Build ppsspp
-          #./b.sh --release --no-sdl2 --no-png
+          #./b.sh --release --no-png
           mkdir -p build
           pushd build
           cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo -DHEADLESS=ON -DUSE_SYSTEM_LIBPNG=OFF -DUSE_SYSTEM_FFMPEG=OFF -DLIBRASHADER_PREBUILT="$GITHUB_WORKSPACE/build-librashader/librashader.so" -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache ..
@@ -253,12 +261,14 @@ jobs:
         run: |
           find . -name "PPSSPPSDL"
           find . -name "PPSSPP*.AppImage" -exec chmod +x '{}' \;
-          find . -name "PPSSPP*.AppBundle" -exec chmod +x '{}' \;
           find . -name "PPSSPP*.zsync"
           mkdir artifacts
-          # There's more than one AppImage (PPSSPP and PPSSPPHeadless), so no [ -e glob ].
-          find . -maxdepth 1 \( -name "PPSSPP*.AppImage" -o -name "PPSSPP*.AppBundle" -o -name "PPSSPP*.zsync" \) -exec cp -a '{}' artifacts/ \;
-          ls -l artifacts/
+          if [ -e ./PPSSPP*.AppImage ]; then
+            cp -a ./PPSSPP*.AppImage artifacts/
+          fi
+          if [ -e ./PPSSPP*.zsync ]; then
+            cp ./PPSSPP*.zsync artifacts/
+          fi
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
@@ -267,7 +277,7 @@ jobs:
           path: artifacts/
 
       - name: Upload release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         if: github.ref_type == 'tag'
         with:
           token: ${{ secrets.GITHUB_TOKEN }}

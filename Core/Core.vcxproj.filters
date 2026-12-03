@@ -94,6 +94,9 @@
     <Filter Include="MIPS\LoongArch64">
       <UniqueIdentifier>{1ef9e44d-2e76-4984-a6e5-5f6f143acfc8}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Slang">
+      <UniqueIdentifier>{7b4f2e19-9a38-4c61-8d2e-5f1a3c9e0b47}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="ELF\ElfReader.cpp">
@@ -536,9 +539,9 @@
       <Filter>HLE\Libraries</Filter>
     </ClCompile>
     <ClCompile Include="HLE\AdhocTransportRelay.cpp">
-    <ClCompile Include="HLE\AdhocTransportNetSim.cpp">
       <Filter>HLE\Libraries</Filter>
     </ClCompile>
+    <ClCompile Include="HLE\AdhocTransportNetSim.cpp">
       <Filter>HLE\Libraries</Filter>
     </ClCompile>
     <ClCompile Include="HLE\sceNetAdhoc.cpp">
@@ -689,6 +692,9 @@
       <Filter>Core</Filter>
     </ClCompile>
     <ClCompile Include="HLE\KUBridge.cpp">
+      <Filter>HLE\Libraries</Filter>
+    </ClCompile>
+    <ClCompile Include="HLE\SystemCtrl.cpp">
       <Filter>HLE\Libraries</Filter>
     </ClCompile>
     <ClCompile Include="HLE\sceSysreg.cpp">
@@ -1322,6 +1328,9 @@
       <Filter>Util</Filter>
     </ClCompile>
     <ClCompile Include="Util\MemStick.cpp">
+      <Filter>Util</Filter>
+    </ClCompile>
+    <ClCompile Include="Util\StorageTest.cpp">
       <Filter>Util</Filter>
     </ClCompile>
     <ClCompile Include="HW\Atrac3Standalone.cpp">
@@ -2064,6 +2073,9 @@
     <ClInclude Include="HLE\KUBridge.h">
       <Filter>HLE\Libraries</Filter>
     </ClInclude>
+    <ClInclude Include="HLE\SystemCtrl.h">
+      <Filter>HLE\Libraries</Filter>
+    </ClInclude>
     <ClInclude Include="HLE\sceSysreg.h">
       <Filter>HLE\Libraries</Filter>
     </ClInclude>
@@ -2314,6 +2326,9 @@
       <Filter>Util</Filter>
     </ClInclude>
     <ClInclude Include="Util\MemStick.h">
+      <Filter>Util</Filter>
+    </ClInclude>
+    <ClInclude Include="Util\StorageTest.h">
       <Filter>Util</Filter>
     </ClInclude>
     <ClInclude Include="HW\Atrac3Standalone.h">

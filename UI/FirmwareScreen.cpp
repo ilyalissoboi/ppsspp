@@ -16,6 +16,7 @@
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
 #include "Common/Data/Text/I18n.h"
+#include "Common/System/OSD.h"
 #include "Common/Data/Text/Parsers.h"
 #include "Common/Log.h"
 #include "Common/StringUtils.h"
@@ -33,13 +34,15 @@
 #include "Core/System.h"
 #include "Core/Util/PathUtil.h"
 
+#include "UI/BackgroundAudio.h"
 #include "UI/FirmwareScreen.h"
+#include "UI/GameInfoCache.h"
 #include "UI/InstallUpdateScreen.h"
 #include "UI/MiscViews.h"
 
 std::string_view FirmwareScreen::GetTitle() const {
 	auto sy = GetI18NCategory(I18NCat::SYSTEM);
-	return sy->T("PSP Firmware");
+	return sy->T("PSP firmware (XMB)");
 }
 
 void FirmwareScreen::BeforeCreateViews() {
@@ -60,6 +63,7 @@ void FirmwareScreen::StartScan(bool eraseFirst) {
 		[state = scan_, nandRoot = nandRoot_, eraseFirst]() {
 		if (eraseFirst) {
 			EraseInstalledFirmware(nandRoot, &state->eraseError);
+			state->erased = true;
 		}
 		ReadInstalledFirmwareInfo(nandRoot, &state->info);
 		// Everything above is published by this store.
@@ -76,6 +80,12 @@ void FirmwareScreen::update() {
 	}
 	if (!scan_->eraseError.empty()) {
 		ERROR_LOG(Log::Loader, "Failed to erase the firmware: %s", scan_->eraseError.c_str());
+		// Otherwise the firmware just stays listed, with no word on why.
+		g_OSD.Show(OSDType::MESSAGE_ERROR, T(I18NCat::SYSTEM, "Failed"), scan_->eraseError);
+	}
+	if (scan_->erased) {
+		// Back to our own UI sounds.
+		g_BackgroundAudio.SFX().ReloadSamples();
 	}
 	info_ = scan_->info;
 	scan_.reset();
@@ -100,6 +110,14 @@ void FirmwareScreen::CreateContentViews(UI::ViewGroup *parent) {
 
 	ChoiceGroupList *list = parent->Add(new ChoiceGroupList());
 
+	// The description needs no scan, so it's there while loading too.
+	list->Add(new HintView(sy->T("FirmwareSources", "Installing a PSP firmware can improve game compatibility, gives some games their proper fonts, and lets you run the XMB, the real PSP's main menu. PPSSPP works without one, but having one installed is highly recommended.")));
+
+	// Matters most when there's no firmware yet, since that's when a disc's updater gets installed.
+	ChoiceGroup *contentSettings = list->Add(new ChoiceGroup());
+	contentSettings->Add(new CheckBox(&g_Config.bAutoUpgradeFirmware, sy->T("Install or upgrade firmware from game discs"),
+		sy->T("AutoUpgradeFirmwareDesc", "Most game discs carry a firmware updater. Install it when there's no firmware yet, or when the disc's is newer.")));
+
 	if (!scanned_) {
 		auto mm = GetI18NCategory(I18NCat::MAINMENU);
 		list->Add(new TextView(mm->T("Loading..."), ALIGN_LEFT, false));
@@ -107,8 +125,7 @@ void FirmwareScreen::CreateContentViews(UI::ViewGroup *parent) {
 	}
 
 	if (!info_.anythingInstalled) {
-		list->Add(new NoticeView(NoticeLevel::INFO, sy->T("No firmware installed"),
-			sy->T("FirmwareSources", "PPSSPP has its own replacements for the PSP's system files, so a firmware is optional. Installing one gets you the real fonts, and lets you launch the XMB. Most game discs carry a firmware updater - open a game's info screen to install from it.")));
+		list->Add(new NoticeView(NoticeLevel::INFO, sy->T("No firmware installed"), ""));
 		list->Add(new TextWithImage(ImageID("I_FOLDER"), GetFriendlyPath(nandRoot_)));
 		return;
 	}
@@ -139,19 +156,13 @@ void FirmwareScreen::CreateContentViews(UI::ViewGroup *parent) {
 
 	ChoiceGroup *content = list->Add(new ChoiceGroup(sy->T("Contents")));
 	content->Add(new InfoItem(sy->T("Fonts"), info_.fontCount));
-	if (fullFirmware) {
-		content->Add(new InfoItem(sy->T("Kernel modules"), info_.kernelModuleCount));
-	}
 	if (fullFirmware || info_.hasVsh) {
 		content->Add(new InfoItem(sy->T("XMB (VSH)"), info_.hasVsh ? di->T("Yes") : di->T("No")));
-	}
-	if (fullFirmware) {
-		content->Add(new InfoItem(sy->T("Files"), info_.fileCount));
 	}
 	content->Add(new InfoItem(st->T("Size"), NiceSizeFormat(info_.totalSize)));
 }
 
-void FirmwareScreen::CreateSettingsViews(UI::ViewGroup *parent) {
+void FirmwareScreen::CreateSettingsViews(UI::ViewGroup *parent, bool inPopup) {
 	using namespace UI;
 
 	auto sy = GetI18NCategory(I18NCat::SYSTEM);
@@ -171,11 +182,8 @@ void FirmwareScreen::CreateSettingsViews(UI::ViewGroup *parent) {
 	ChoiceGroup *launchGroup = groups->Add(new ChoiceGroup());
 	Choice *launch = launchGroup->Add(new Choice(sy->T("Launch XMB"), ImageID("I_PLAY")));
 
-	ChoiceGroup *settings = groups->Add(new ChoiceGroup());
-	settings->Add(new CheckBox(&g_Config.bAutoUpgradeFirmware, sy->T("Install or upgrade firmware from game discs"),
-		sy->T("AutoUpgradeFirmwareDesc", "Most game discs carry a firmware updater. Install it when there's no firmware yet, or when the disc's is newer.")));
-
-	ChoiceGroup *actions = groups->Add(new ChoiceGroup());
+	// Only added if something ends up in it.
+	ChoiceGroup *actions = new ChoiceGroup();
 	launch->OnClick.Add([this](UI::EventParams &) {
 		LaunchVSH();
 	});
@@ -202,12 +210,17 @@ void FirmwareScreen::CreateSettingsViews(UI::ViewGroup *parent) {
 			System_LaunchUrl(LaunchUrlType::LOCAL_FOLDER, nandRoot_.ToString());
 		});
 	}
+	if (actions->GetNumSubviews() > 0) {
+		groups->Add(actions);
+	} else {
+		delete actions;
+	}
 
 	auto di = GetI18NCategory(I18NCat::DIALOG);
 
 	Choice *moreInfo = groups->Add(new ChoiceGroup())->Add(new Choice(di->T("More info")));
 	moreInfo->OnClick.Add([](UI::EventParams &) {
-		System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://www.ppsspp.org/docs/getting-started/how-to-run-the-vsh/");
+		System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://www.ppsspp.org/docs/getting-started/how-to-run-the-xmb/");
 	});
 	moreInfo->SetIconRight(ImageID("I_LINK_OUT"));
 
@@ -232,7 +245,10 @@ void FirmwareScreen::BrowseForUpdater() {
 	auto iz = GetI18NCategory(I18NCat::INSTALLZIP);
 	System_BrowseForFile(GetRequesterToken(), iz->T("Install PSP firmware update"), BrowseFileType::BOOTABLE,
 		[this](std::string_view value, int) {
-		screenManager()->push(new InstallUpdateScreen(Path(value), "", false));
+		const Path path(value);
+		std::shared_ptr<GameInfo> info = g_gameInfoCache->GetInfo(nullptr, path, GameInfoFlags::PARAM_SFO, nullptr, GameInfoFlags::EMPTY, TaskPriority::HIGH);
+		info->WaitUntilReady(GameInfoFlags::PARAM_SFO);
+		screenManager()->push(new InstallUpdateScreen(path, info->GetTitle(), false));
 	});
 }
 

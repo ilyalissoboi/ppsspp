@@ -189,6 +189,8 @@ struct IoAsyncParams {
 			u32 filenameAddr;
 			int flags;
 			int mode;
+			// -1 in states from before it was saved, then it comes from filenameAddr.
+			int delayUs;
 		} open;
 		struct {
 			u32 addr;
@@ -248,7 +250,7 @@ public:
 	}
 
 	void DoState(PointerWrap &p) override {
-		auto s = p.Section("FileNode", 1, 3);
+		auto s = p.Section("FileNode", 1, 4);
 		if (!s)
 			return;
 
@@ -302,6 +304,13 @@ public:
 			Do(p, isTTY);
 		}
 		Do(p, pausedWaits);
+		if (s >= 4) {
+			Do(p, closingThread);
+			Do(p, closingHadWaiter);
+		} else {
+			closingThread = 0;
+			closingHadWaiter = false;
+		}
 	}
 
 	std::string fullpath;
@@ -317,6 +326,10 @@ public:
 	bool sectorBlockMode = false;
 	// TODO: Use an enum instead?
 	bool closePending = false;
+	// A thread blocked in sceIoClose until the running async op finishes (old SDKs only).
+	SceUID closingThread = 0;
+	// Whether a thread was already waiting for the result when that close began.
+	bool closingHadWaiter = false;
 
 	bool infoReady = false;
 	PSPFileInfo info;
@@ -401,6 +414,11 @@ static void __IoFreeFd(int fd, u32 &error) {
 				return;
 			}
 
+			if (f->closingThread) {
+				HLEKernel::ResumeFromWait(f->closingThread, WAITTYPE_IO, fd, 0);
+				f->closingThread = 0;
+			}
+
 			// Wake anyone waiting on the file before closing it.
 			for (size_t i = 0; i < f->waitingThreads.size(); ++i) {
 				HLEKernel::ResumeFromWait(f->waitingThreads[i], WAITTYPE_ASYNCIO, f->GetUID(), (int)SCE_KERNEL_ERROR_WAIT_DELETE);
@@ -468,27 +486,53 @@ static void __IoAsyncNotify(u64 userdata, int cyclesLate) {
 		__IoCompleteAsyncIO(f);
 	}
 
-	if (f->waitingThreads.empty()) {
+	// The callback for a CloseAsync isn't run by the sceIoWaitAsyncCB that collects it, only by a
+	// later wait (pspautotests io/async/async).
+	const SceUID lateCallback = f->closePending ? f->callbackID : 0;
+	const u32 lateCallbackArg = f->callbackArg;
+	const SceUID closingThread = f->closingThread;
+	if (f->waitingThreads.empty() && !closingThread) {
+		if (lateCallback) {
+			__KernelNotifyCallback(lateCallback, lateCallbackArg);
+		}
 		return;
 	}
 
-	SceUID threadID = f->waitingThreads.front();
-	f->waitingThreads.erase(f->waitingThreads.begin());
+	bool woke = false;
+	// Skip threads that stopped waiting (released, or deleted) since they started.
+	while (!woke && !f->waitingThreads.empty()) {
+		SceUID threadID = f->waitingThreads.front();
+		f->waitingThreads.erase(f->waitingThreads.begin());
 
-	u32 address = __KernelGetWaitValue(threadID, error);
-	if (HLEKernel::VerifyWait(threadID, WAITTYPE_ASYNCIO, f->GetUID())) {
-		HLEKernel::ResumeFromWait(threadID, WAITTYPE_ASYNCIO, f->GetUID(), 0);
-		// Someone woke up, so it's no longer got one.
-		f->hasAsyncResult = false;
+		u32 address = __KernelGetWaitValue(threadID, error);
+		if (HLEKernel::VerifyWait(threadID, WAITTYPE_ASYNCIO, f->GetUID())) {
+			// A thread that started waiting while sceIoClose was blocked gets the result, but fails
+			// since the close already deleted the semaphore (pspautotests io/async/async).
+			int waitResult = closingThread && !f->closingHadWaiter ? (int)SCE_KERNEL_ERROR_UNKNOWN_SEMID : 0;
+			HLEKernel::ResumeFromWait(threadID, WAITTYPE_ASYNCIO, f->GetUID(), waitResult);
+			// Someone woke up, so it's no longer got one.
+			f->hasAsyncResult = false;
 
-		if (Memory::IsValid4AlignedAddress(address)) {
-			Memory::WriteUnchecked_U64((u64)f->asyncResult, address);
+			if (Memory::IsValid4AlignedAddress(address)) {
+				Memory::WriteUnchecked_U64((u64)f->asyncResult, address);
+			}
+			woke = true;
 		}
+	}
 
+	if (closingThread) {
+		// The op sceIoClose was waiting for is done, so the close finishes now.
+		f->closingThread = 0;
+		HLEKernel::ResumeFromWait(closingThread, WAITTYPE_IO, fd, 0);
+		__IoFreeFd(fd, error);
+	} else if (woke && f->closePending) {
 		// If this was a sceIoCloseAsync, we should close it at this point.
-		if (f->closePending) {
-			__IoFreeFd(fd, error);
-		}
+		__IoFreeFd(fd, error);
+	}
+	if (lateCallback) {
+		__KernelNotifyCallback(lateCallback, lateCallbackArg);
+	}
+	if (woke || closingThread) {
 		// Like any interrupt that wakes a thread, this dispatches right away, so a better
 		// priority waiter doesn't sit ready until something else happens to reschedule.
 		__KernelReSchedule("async io completed");
@@ -715,7 +759,7 @@ void __IoShutdown() {
 }
 
 void __IoDoState(PointerWrap &p) {
-	auto s = p.Section("sceIo", 1, 5);
+	auto s = p.Section("sceIo", 1, 6);
 	if (!s)
 		return;
 
@@ -762,6 +806,9 @@ void __IoDoState(PointerWrap &p) {
 
 		if (s >= 4) {
 			p.DoVoid(&asyncParams[i], (int)sizeof(IoAsyncParams));
+			if (s < 6 && asyncParams[i].op == IoAsyncOp::OPEN) {
+				asyncParams[i].open.delayUs = -1;
+			}
 			bool hasThread = asyncThreads[i] != nullptr;
 			Do(p, hasThread);
 			if (hasThread) {
@@ -803,6 +850,10 @@ u32 __IoGetFileHandleFromId(u32 id, u32 &outError)
 }
 
 static void IoStartAsyncThread(int id, FileNode *f) {
+	// Starting an async op turns dispatch back on (pspautotests io/async/async, IoctlAsync untested).
+	if (!__KernelIsDispatchEnabled()) {
+		hleCall(ThreadManForUser, u32, sceKernelResumeDispatchThread, 1);
+	}
 	if (asyncThreads[id] && !asyncThreads[id]->Stopped()) {
 		// Wake the thread up.
 		if (asyncParams[id].priority == -1 && sceKernelGetCompiledSdkVersion() >= 0x04020000) {
@@ -843,7 +894,8 @@ static u32 sceIoAssign(u32 alias_addr, u32 physical_addr, u32 filesystem_addr, i
 			perm = "unhandled";
 			break;
 	}
-	WARN_LOG_REPORT(Log::sceIo, "sceIoAssign(%s, %s, %s, %s, %08x, %i)", alias.c_str(), physical_dev.c_str(), filesystem_dev.c_str(), perm.c_str(), arg_addr, argSize);
+	// We don't actually assign. This seems to assign device names to other devices.
+	INFO_LOG(Log::sceIo, "sceIoAssign(%s, %s, %s, %s, %08x, %i): Ignored", alias.c_str(), physical_dev.c_str(), filesystem_dev.c_str(), perm.c_str(), arg_addr, argSize);
 	return 0;
 }
 
@@ -880,7 +932,8 @@ u64 __IoCompleteAsyncIO(FileNode *f) {
 	} else {
 		// It's okay, not all operations are deferred.
 	}
-	if (f->callbackID) {
+	// A CloseAsync notifies only once its waiter is woken, see __IoAsyncNotify.
+	if (f->callbackID && !f->closePending) {
 		__KernelNotifyCallback(f->callbackID, f->callbackArg);
 	}
 	f->pendingAsyncResult = false;
@@ -899,12 +952,32 @@ void ConvertTmToPspDateTime(ScePspDateTime& date_out, const tm& date_in, int mic
 	date_out.microsecond = microSeconds;
 }
 
+void RoundToFATDateTimes(ScePspDateTime &ctime, ScePspDateTime &atime, ScePspDateTime &mtime) {
+	// pspautotests utility/savedata/listtimes: a real memory stick reports no microseconds, the
+	// modification time to two seconds, and the last access as a date only, which reading the
+	// file doesn't move within the day. Passing on the host's atime let any read on the host change
+	// it, and Crush compares a whole LIST entry with the one it took after saving (issue #18664).
+	ctime.microsecond = 0;
+	atime.hour = 0;
+	atime.minute = 0;
+	atime.second = 0;
+	atime.microsecond = 0;
+	mtime.second &= ~1;
+	mtime.microsecond = 0;
+}
+
 // isFAT is whether the file lives on a FAT volume (the memory stick), which changes both the
 // permissions reported and whether st_private means anything.
-static void __IoGetStat(SceIoStat *stat, const PSPFileInfo &info, bool isFAT) {
+// dest is in PSP memory and need not be aligned, so the struct is filled in a local copy: storing
+// st_size straight into a misaligned buffer is a SIGBUS on 32-bit ARM.
+static void __IoGetStat(void *dest, const PSPFileInfo &info, bool isFAT) {
 	// Deliberately no memset: pspautotests io/stat poisons the struct and shows a real PSP writes
 	// only as far as the timestamps - the six st_private words come back exactly as the caller
 	// left them. Clearing the whole struct would destroy 24 bytes the kernel never touches.
+	SceIoStat local;
+	memcpy(&local, dest, sizeof(local));
+	SceIoStat *stat = &local;
+
 	int type, attr;
 	if (info.type & FILETYPE_DIRECTORY) {
 		type = SCE_STM_FDIR;
@@ -929,11 +1002,15 @@ static void __IoGetStat(SceIoStat *stat, const PSPFileInfo &info, bool isFAT) {
 	ConvertTmToPspDateTime(stat->st_a_time, info.atime, info.atimeUs);
 	ConvertTmToPspDateTime(stat->st_c_time, info.ctime, info.ctimeUs);
 	ConvertTmToPspDateTime(stat->st_m_time, info.mtime, info.mtimeUs);
+	if (isFAT) {
+		RoundToFATDateTimes(stat->st_c_time, stat->st_a_time, stat->st_m_time);
+	}
 	// st_private[0] carries the LBN on a UMD, which games read to build disc0:/sce_lbn paths -
 	// see umd/raw_access. On the memory stick a real PSP leaves it alone entirely.
 	if (!isFAT) {
 		stat->st_private[0] = info.startSector;
 	}
+	memcpy(dest, &local, sizeof(local));
 }
 
 static void __IoSchedAsync(FileNode *f, int fd, int usec) {
@@ -1028,8 +1105,8 @@ static u32 sceIoChstat(const char *filename, u32 iostatptr, u32 changebits) {
 		ERROR_LOG(Log::sceIo, "sceIoChstat: change creation time requested");
 	if (changebits & SCE_CST_AT)
 		ERROR_LOG(Log::sceIo, "sceIoChstat: change access time requested");
-	if (changebits & SCE_CST_MT)
-		ERROR_LOG_REPORT(Log::sceIo, "sceIoChstat: change modification time to %04d-%02d-%02d requested", iostat->st_m_time.year, iostat->st_m_time.month, iostat->st_m_time.day);
+	if (changebits & SCE_CST_MT)  // This is used by iso_tool, XMB, uo_snes9x and nothing else.
+		ERROR_LOG(Log::sceIo, "sceIoChstat: change modification time to %04d-%02d-%02d requested", iostat->st_m_time.year, iostat->st_m_time.month, iostat->st_m_time.day);
 	if (changebits & SCE_CST_PRVT)
 		ERROR_LOG(Log::sceIo, "sceIoChstat: change private data requested");
 	return 0;
@@ -1048,8 +1125,13 @@ static u32 npdrmRead(FileNode *f, u8 *data, int size) {
 	block  = pgd->file_offset/pgd->block_size;
 	offset = pgd->file_offset%pgd->block_size;
 
-	if (size > (int)pgd->data_size)
-		size = (int)pgd->data_size;
+	// Unsigned: data_size comes from the (forgeable) header, and a value over 2^31 turned the
+	// clamp into a huge read. Only what's left of the file can be read, too.
+	const u32 available = pgd->file_offset < pgd->data_size ? pgd->data_size - pgd->file_offset : 0;
+	if (size < 0)
+		size = 0;
+	if ((u32)size > available)
+		size = (int)available;
 	remain_size = size;
 
 	KirkState *kirk = __ChnnlsvKirkState();
@@ -1135,11 +1217,20 @@ static bool __IoRead(int &result, int id, u32 data_addr, int size, int &us) {
 		} else if (size < 0) {
 			result = SCE_KERNEL_ERROR_ILLEGAL_ADDR;
 			return true;
+		} else if (data_addr == 0) {
+			// Even for 0 bytes, on ms0: (pspautotests io/file/file).
+			result = SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT;
+			return true;
 		} else if (Memory::IsValidAddress(data_addr)) {
 			const std::string tag = "IoRead/" + IODetermineFilename(f);
 			NotifyMemInfo(MemBlockFlags::WRITE, data_addr, size, tag.c_str(), tag.size());
 			u8 *data = (u8 *)Memory::GetPointerUnchecked(data_addr);
 			u32 validSize = Memory::ClampValidSizeAt(data_addr, size);
+			// Block devices count the size in sectors, so clamp what that many sectors cover.
+			if ((pspFileSystem.DevType(f->handle) & PSPDevType::BLOCK) != 0) {
+				const u32 bytes = (u32)std::min<u64>((u64)size * 2048, 0xFFFFFFFF);
+				validSize = Memory::ClampValidSizeAt(data_addr, bytes) / 2048;
+			}
 			if (f->npdrm) {
 				result = npdrmRead(f, data, validSize);
 				currentMIPS->InvalidateICacheRangeDeferred(data_addr, validSize);
@@ -1214,7 +1305,9 @@ static u32 sceIoRead(int id, u32 data_addr, int size) {
 		__KernelWaitCurThread(WAITTYPE_IO, id, 0, 0, false, "io read");
 		f->waitingSyncThreads.push_back(__KernelGetCurThread());
 		return hleLogDebug(Log::sceIo, 0, "deferring result");
-	} else if (result >= 0) {
+	} else if (result >= 0 || result == (int)SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT) {
+		// The driver refuses a NULL buffer, after the call got as far as rescheduling
+		// (pspautotests audio/mp3/notifyadd reads 0 bytes into NULL).
 		return hleDelayResult(hleLogDebug(Log::sceIo, result), "io read", us);
 	} else {
 		return hleLogWarning(Log::ME, result, "error %08x", result);
@@ -1227,6 +1320,10 @@ static u32 sceIoReadAsync(int id, u32 data_addr, int size) {
 	if (f) {
 		if (f->asyncBusy()) {
 			return hleLogWarning(Log::sceIo, SCE_KERNEL_ERROR_ASYNC_BUSY, "async busy");
+		}
+		// Checked before queueing, so it's returned here, not as the async result.
+		if (!(f->openMode & FILEACCESS_READ)) {
+			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_BADF, "wrong access mode");
 		}
 
 		auto &params = asyncParams[id];
@@ -1271,8 +1368,8 @@ static bool __IoWrite(int &result, int id, u32 data_addr, int size, int &us) {
 		us = 100;
 	}
 
-	const void *data_ptr = Memory::GetPointerOrException(data_addr);
 	const u32 validSize = Memory::ClampValidSizeAt(data_addr, size);
+	const void *data_ptr = validSize ? Memory::GetPointerUnchecked(data_addr) : nullptr;
 	// Let's handle stdout/stderr specially.
 	if (id == PSP_STDOUT || id == PSP_STDERR) {
 		__IoWriteToHostOutput(id == PSP_STDERR ? DebugOutputChannel::StdErr : DebugOutputChannel::StdOut,
@@ -1291,8 +1388,13 @@ static bool __IoWrite(int &result, int id, u32 data_addr, int size, int &us) {
 			result = SCE_KERNEL_ERROR_BADF;
 			return true;
 		}
-		if (size < 0) {
+		// Checked in this order on ms0: (pspautotests io/file/file).
+		if (size < 0 || (data_addr & 0x80000000) != 0) {
 			result = SCE_KERNEL_ERROR_ILLEGAL_ADDR;
+			return true;
+		}
+		if (data_addr == 0) {
+			result = SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT;
 			return true;
 		}
 
@@ -1386,6 +1488,10 @@ static u32 sceIoWriteAsync(int id, u32 data_addr, int size) {
 		if (f->asyncBusy()) {
 			return hleLogWarning(Log::sceIo, SCE_KERNEL_ERROR_ASYNC_BUSY, "async busy");
 		}
+		// Checked before queueing, so it's returned here, not as the async result.
+		if (!(f->openMode & FILEACCESS_WRITE)) {
+			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_BADF, "wrong access mode");
+		}
 
 		auto &params = asyncParams[id];
 		params.op = IoAsyncOp::WRITE;
@@ -1434,28 +1540,27 @@ static u32 sceIoCancel(int id)
 	}
 }
 
-static u32 npdrmLseek(FileNode *f, s32 where, FileMove whence)
+static s64 npdrmLseek(FileNode *f, s64 where, FileMove whence)
 {
-	u32 newPos, blockPos;
-
 	if (!f->pgdInfo) {
 		//WARN_LOG(Log::IO, "npdrmLseek: pgdInfo is null for file %s, seeking as non-encrypted", f->fullpath.c_str());
-		return (u32)pspFileSystem.SeekFile(f->handle, where, whence);
+		return (s64)pspFileSystem.SeekFile(f->handle, where, whence);
 	}
+	s64 newPos;
 	if(whence==FILEMOVE_BEGIN){
 		newPos = where;
 	}else if(whence==FILEMOVE_CURRENT){
-		newPos = f->pgdInfo->file_offset+where;
+		newPos = (s64)f->pgdInfo->file_offset+where;
 	}else{
-		newPos = f->pgdInfo->data_size+where;
+		newPos = (s64)f->pgdInfo->data_size+where;
 	}
 
-	if (newPos > f->pgdInfo->data_size)
+	if (newPos < 0 || newPos > f->pgdInfo->data_size)
 		return -EINVAL;
 
-	f->pgdInfo->file_offset = newPos;
-	blockPos = newPos&~(f->pgdInfo->block_size-1);
-	pspFileSystem.SeekFile(f->handle, (s32)f->pgdInfo->data_offset+blockPos, whence);
+	f->pgdInfo->file_offset = (u32)newPos;
+	const u32 blockPos = (u32)newPos & ~(f->pgdInfo->block_size-1);
+	pspFileSystem.SeekFile(f->handle, (s64)f->pgdInfo->data_offset+blockPos, FILEMOVE_BEGIN);
 
 	return newPos;
 }
@@ -1486,9 +1591,10 @@ static s64 __IoLseekDest(FileNode *f, s64 offset, int whence, FileMove &seek) {
 		return (s32)SCE_KERNEL_ERROR_INVAL;
 	}
 
-	// Yes, -1 is the correct return code for this case.
-	if (newPos < 0)
-		return -1;
+	// On ms0:, a position before the start or past what a u32 holds (pspautotests io/file/file).
+	// PSPLink's host0: returns -1 instead.
+	if (newPos < 0 || newPos > 0xFFFFFFFFLL)
+		return (s32)SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT;
 	return newPos;
 }
 
@@ -1503,12 +1609,11 @@ static s64 __IoLseek(SceUID id, s64 offset, int whence) {
 		FileMove seek;
 		s64 newPos = __IoLseekDest(f, offset, whence, seek);
 
-		if(f->npdrm)
-			return npdrmLseek(f, (s32)offset, seek);
-
 		if (newPos < 0)
 			return newPos;
-		return pspFileSystem.SeekFile(f->handle, (s32) offset, seek);
+		if (f->npdrm)
+			return npdrmLseek(f, offset, seek);
+		return pspFileSystem.SeekFile(f->handle, offset, seek);
 	} else {
 		return (s32) error;
 	}
@@ -1516,7 +1621,7 @@ static s64 __IoLseek(SceUID id, s64 offset, int whence) {
 
 static s64 sceIoLseek(int id, s64 offset, int whence) {
 	s64 result = __IoLseek(id, offset, whence);
-	if (result >= 0 || result == -1) {
+	if (result >= 0 || result == (s32)SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT) {
 		// Educated guess at timing.
 		hleEatCycles(1400);
 		hleReSchedule("io seek");
@@ -1528,7 +1633,7 @@ static s64 sceIoLseek(int id, s64 offset, int whence) {
 
 static u32 sceIoLseek32(int id, int offset, int whence) {
 	s32 result = (s32) __IoLseek(id, offset, whence);
-	if (result >= 0 || result == -1) {
+	if (result >= 0 || result == (s32)SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT) {
 		// Educated guess at timing.
 		hleEatCycles(1400);
 		hleReSchedule("io seek");
@@ -1718,9 +1823,33 @@ static u32 sceIoOpen(const char *filename, int flags, int mode) {
 }
 
 static u32 sceIoClose(int id) {
+	// Even with no async op (pspautotests io/async/async).
+	if (__IsInInterrupt()) {
+		return hleLogDebug(Log::sceIo, SCE_KERNEL_ERROR_ILLEGAL_CONTEXT, "illegal context");
+	}
 	u32 error;
-	// Closing the memory stick's raw device doesn't reschedule (pspautotests io/msstor/msstor).
 	FileNode *f = __IoGetFd(id, error);
+	if (f && f->asyncBusy()) {
+		// Past SDK 2.06, an async op that's pending or not yet collected keeps the fd open.
+		// Misshitsu no Sacrifice closes right after sceIoReadAsync and collects the read later.
+		if (sceKernelGetCompiledSdkVersion() > 0x02060010) {
+			return hleLogDebug(Log::sceIo, SCE_KERNEL_ERROR_ASYNC_BUSY, "async busy");
+		}
+		// Before that, the close waits for the op, whether it's queued, running or done.
+		if (!__KernelIsDispatchEnabled()) {
+			return hleLogDebug(Log::sceIo, SCE_KERNEL_ERROR_CAN_NOT_WAIT, "dispatch disabled");
+		}
+		// A queued op is cancelled, but one already running is waited for, and the thread waiting
+		// on it gets its result (pspautotests io/async/async).
+		if (f->pendingAsyncResult && asyncParams[id].op == IoAsyncOp::NONE && !f->closingThread) {
+			HLEKernel::CleanupWaitingThreads(WAITTYPE_ASYNCIO, f->GetUID(), f->waitingThreads);
+			f->closingThread = __KernelGetCurThread();
+			f->closingHadWaiter = !f->waitingThreads.empty();
+			__KernelWaitCurThread(WAITTYPE_IO, id, 0, 0, false, "io close");
+			return hleLogDebug(Log::sceIo, 0, "waiting for async op");
+		}
+	}
+	// Closing the memory stick's raw device doesn't reschedule (pspautotests io/msstor/msstor).
 	const bool rawMemstick = f && startsWithNoCase(f->fullpath, "msstor");
 	__IoFreeFd(id, error);
 	if (rawMemstick) {
@@ -1730,17 +1859,71 @@ static u32 sceIoClose(int id) {
 	return hleDelayResult(hleLogDebug(Log::sceIo, error), "file closed", 100);
 }
 
+static bool IoMapPath(const std::string &name, IFileSystem **sys, std::string *path) {
+	return pspFileSystem.MapFilePath(name, path, sys) == 0;
+}
+
+static bool IoIsFileOpen(IFileSystem *sys, const std::string &path) {
+	for (int i = PSP_MIN_FD; i < PSP_COUNT_FDS; ++i) {
+		u32 error;
+		FileNode *f = fds[i] ? __IoGetFd(i, error) : nullptr;
+		IFileSystem *fsys = nullptr;
+		std::string fpath;
+		if (f && f->handle != (u32)-1 && IoMapPath(f->fullpath, &fsys, &fpath) && fsys == sys && equalsNoCase(fpath, path)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool IoIsRootPath(const std::string &path) {
+	return path.empty() || path == "/";
+}
+
+// The error codes for Remove, Mkdir and Rmdir are from ms0: (pspautotests io/file/file). Working
+// them out here keeps them from depending on what the host's file calls allow.
 static u32 sceIoRemove(const char *filename) {
-	if (!pspFileSystem.GetFileInfo(filename).exists) {
+	IFileSystem *sys;
+	std::string path;
+	if (!IoMapPath(filename, &sys, &path)) {
+		return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_NODEV, "no such device");
+	}
+	const PSPFileInfo info = sys->GetFileInfo(path);
+	if (!info.exists) {
 		return hleDelayResult(hleLogWarning(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND), "file removed", 100);
 	}
+	if (info.type == FILETYPE_DIRECTORY || IoIsFileOpen(sys, path)) {
+		return hleDelayResult(hleLogWarning(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_NO_PERM), "file removed", 100);
+	}
 
-	pspFileSystem.RemoveFile(filename);
+	if (!pspFileSystem.RemoveFile(filename)) {
+		// The host refused (read-only, locked by another program). Not a case the PSP has.
+		return hleDelayResult(hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_NO_PERM, "host delete failed"), "file removed", 100);
+	}
 	// TODO: This timing isn't necessarily accurate, low end for now.
 	return hleDelayResult(hleLogDebug(Log::sceIo, 0), "file removed", 100);
 }
 
 static u32 sceIoMkdir(const char *dirname, int mode) {
+	IFileSystem *sys;
+	std::string path;
+	if (!IoMapPath(dirname, &sys, &path)) {
+		return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_NODEV, "no such device");
+	}
+	if (IoIsRootPath(path)) {
+		return hleDelayResult(hleLogWarning(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT), "mkdir", 1000);
+	}
+	if (sys->GetFileInfo(path).exists) {
+		return hleDelayResult(hleLogWarning(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_FILE_ALREADY_EXISTS), "mkdir", 1000);
+	}
+	const size_t slash = path.find_last_of('/');
+	if (slash != std::string::npos && slash != 0) {
+		const PSPFileInfo parent = sys->GetFileInfo(path.substr(0, slash));
+		if (!parent.exists || parent.type != FILETYPE_DIRECTORY) {
+			return hleDelayResult(hleLogWarning(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND), "mkdir", 1000);
+		}
+	}
+
 	// TODO: Improve timing.
 	if (pspFileSystem.MkDir(dirname))
 		return hleDelayResult(hleLogDebug(Log::sceIo, 0), "mkdir", 1000);
@@ -1749,6 +1932,29 @@ static u32 sceIoMkdir(const char *dirname, int mode) {
 }
 
 static u32 sceIoRmdir(const char *dirname) {
+	IFileSystem *sys;
+	std::string path;
+	if (!IoMapPath(dirname, &sys, &path)) {
+		return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_NODEV, "no such device");
+	}
+	const PSPFileInfo info = sys->GetFileInfo(path);
+	if (!info.exists) {
+		return hleDelayResult(hleLogWarning(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND), "rmdir", 1000);
+	}
+	bool empty = true;
+	if (info.type == FILETYPE_DIRECTORY) {
+		for (const PSPFileInfo &entry : sys->GetDirListing(path)) {
+			if (entry.name != "." && entry.name != "..") {
+				empty = false;
+				break;
+			}
+		}
+	}
+	// A file and a directory that isn't empty fail the same way.
+	if (info.type != FILETYPE_DIRECTORY || !empty) {
+		return hleDelayResult(hleLogWarning(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_NO_PERM), "rmdir", 1000);
+	}
+
 	// TODO: Improve timing.
 	if (pspFileSystem.RmDir(dirname))
 		return hleDelayResult(hleLogDebug(Log::sceIo, 0), "rmdir", 1000);
@@ -1771,6 +1977,25 @@ struct DeviceSize {
 static u32 IoOpenFatSearch(u32 argAddr, int argLen);
 static u32 IoGetstatFatComponentPath(u32 argAddr, int argLen);
 static u32 IoOpenFatComponentPath(u32 argAddr, int argLen);
+static u32 IoMkdirFatComponentPath(u32 argAddr, int argLen);
+static u32 IoRenameFullPaths(u32 argAddr, int argLen);
+
+// Devctl 0x02425856: sets the code page for 8.3 names. From fatms.prx (6.61), which passes the
+// word to sceCodepage_driver_b0ae63aa. The XMB sets it at boot and from System Settings >
+// Character Set. We keep host file names, so there's nothing to do.
+static u32 IoSetFatCodepage(u32 argAddr, int argLen) {
+	if (!Memory::IsValid4AlignedAddress(argAddr) || argLen != 4) {
+		return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT);
+	}
+	return hleLogDebug(Log::sceIo, 0, "set code page %d", Memory::ReadUnchecked_U32(argAddr));
+}
+
+// iofilemgr.prx's sceIoDevctl (6.61, 08001a18) refuses a command with bit 15 set from user mode,
+// with ILLEGAL_PERM (pspautotests io/fatmsdevctl, fatms0: 0x0240D81E). Only checked for the
+// commands that call this, in case we misjudge a VSH caller's mode.
+static bool IoDevctlNeedsKernel(int cmd) {
+	return (cmd & 0x8000) != 0 && !hleIsKernelMode() && !__KernelCurThreadIsKernelMode();
+}
 
 static u32 sceIoDevctl(const char *name, int cmd, u32 argAddr, int argLen, u32 outPtr, int outLen) {
 	if (strcmp(name, "emulator:")) {
@@ -1902,6 +2127,16 @@ static u32 sceIoDevctl(const char *name, int cmd, u32 argAddr, int argLen, u32 o
 		return hleReportError(Log::sceIo, 0, "UNIMPL sceIoDevctl(\"%s\", %08x, %08x, %i, %08x, %i)", name, cmd, argAddr, argLen, outPtr, outLen);
 	}
 
+	// loadexec asks the boot device whether LoadExec may run from it: 0x00208811 for a UMD boot,
+	// 0x00208813 from the memory stick. umd9660.prx (2.81, 08000cb0) returns 0 for 0x00208810 and
+	// 0x00208811 without looking at the arguments.
+	if (!strcmp(name, "disc0:") && (cmd == 0x00208810 || cmd == 0x00208811)) {
+		if (IoDevctlNeedsKernel(cmd)) {
+			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ILLEGAL_PERM);
+		}
+		return hleLogDebug(Log::sceIo, 0);
+	}
+
 	// This should really send it on to a FileSystem implementation instead.
 
 	if (!strcmp(name, "mscmhc0:") || !strcmp(name, "ms0:") || !strcmp(name, "memstick:"))
@@ -2026,8 +2261,7 @@ static u32 sceIoDevctl(const char *name, int cmd, u32 argAddr, int argLen, u32 o
 			}
 			break;
 		case 0x02425856:
-			// Used by VSH, no clue what it should do. Let's just return 0.
-			return hleLogError(Log::sceIo, 0, "Unknown memstick devctl: %08x", cmd);
+			return IoSetFatCodepage(argAddr, argLen);
 		case 0x02415864:
 			// Directory search, used by the VSH media browsers before 3.80.
 			return IoOpenFatSearch(argAddr, argLen);
@@ -2037,6 +2271,23 @@ static u32 sceIoDevctl(const char *name, int cmd, u32 argAddr, int argLen, u32 o
 		case 0x02435860:
 			// Open, with the path given the same way as 0x02415864.
 			return IoOpenFatComponentPath(argAddr, argLen);
+		case 0x02415862:
+			// Mkdir, with the path given the same way as 0x02415864.
+			return IoMkdirFatComponentPath(argAddr, argLen);
+		case 0x02415830:
+			return IoRenameFullPaths(argAddr, argLen);
+		case 0x0201580B:
+			// mscmhc0: only. From msstor.prx (6.61, case at 0800dc38): { u32 values[4], u32 mask }, where
+			// mask bit i stores values[i] in the driver (a negative mask stores all four). They're read
+			// on the stick's I/O paths, so probably retry or timeout settings; not traced. The Saved
+			// Data Utility sets them. Nothing for us to do.
+			if (strcmp(name, "mscmhc0:")) {
+				break;
+			}
+			if (!Memory::IsValidRange(argAddr, 20) || argLen < 20) {
+				return hleLogError(Log::sceIo, SCE_ERROR_MEMSTICK_DEVCTL_BAD_PARAMS);
+			}
+			return hleLogDebug(Log::sceIo, 0, "mask %08x", Memory::ReadUnchecked_U32(argAddr + 16));
 		}
 	}
 
@@ -2063,9 +2314,16 @@ static u32 sceIoDevctl(const char *name, int cmd, u32 argAddr, int argLen, u32 o
 	if (!strcmp(name, "fatms0:"))
 	{
 		switch (cmd) {
+		case 0x02425856:
+			return IoSetFatCodepage(argAddr, argLen);
 		case 0x0240d81e:
-			// TODO: Invalidate MS driver file table cache (nop)
-			break;
+			// Invalidate the driver's file table cache. We have none.
+			if (IoDevctlNeedsKernel(cmd)) {
+				return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ILLEGAL_PERM);
+			}
+			return hleLogDebug(Log::sceIo, 0);
+		case 0x02415830:
+			return IoRenameFullPaths(argAddr, argLen);
 		case 0x02415821:
 			// MScmRegisterMSInsertEjectCallback
 			if (Memory::IsValidRange(argAddr, argLen) && argLen >= 4) {
@@ -2293,7 +2551,9 @@ static bool IoPathHasWildcard(const char *path) {
 	return path && strpbrk(path, "*?") != nullptr;
 }
 
-static u32 sceIoRename(const char *from, const char *to) {
+// move: 'to' is a full path, which may be in another directory. Otherwise, only its last component
+// counts, and the file stays in its directory.
+static u32 IoRename(const char *from, const char *to, bool move) {
 	// TODO: Timing isn't terribly accurate.
 
 	// sceIoRename doesn't expand wildcards, it refuses them - in either path, and before it
@@ -2306,11 +2566,24 @@ static u32 sceIoRename(const char *from, const char *to) {
 		return hleDelayResult(hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND), "file renamed", 1000);
 
 	// The PSP won't rename onto something that already exists, and renaming a file onto itself
-	// counts. Host rename() would happily replace the destination.
-	if (pspFileSystem.GetFileInfo(to).exists)
+	// counts. Host rename() would happily replace the destination. For a plain rename that's the
+	// new name in the old file's directory, wherever 'to' points (pspautotests io/fatmsdevctl).
+	// Another device is refused further down, as XDEV.
+	std::string dest = to;
+	const char *fromColon = strchr(from, ':');
+	const char *toColon = strchr(to, ':');
+	const bool sameDevice = !toColon || (fromColon && toColon - to == fromColon - from && !strncmp(from, to, toColon - to));
+	if (!move && sameDevice) {
+		const char *fromSlash = strrchr(from, '/');
+		const char *toSlash = strrchr(to, '/');
+		if (fromSlash) {
+			dest = std::string(from, fromSlash + 1 - from) + (toSlash ? toSlash + 1 : to);
+		}
+	}
+	if (pspFileSystem.GetFileInfo(dest).exists)
 		return hleDelayResult(hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_FILE_ALREADY_EXISTS, "destination exists"), "file renamed", 1000);
 
-	int result = pspFileSystem.RenameFile(from, to);
+	int result = move ? pspFileSystem.MoveFileToPath(from, to) : pspFileSystem.RenameFile(from, to);
 	if (result == (int)SCE_KERNEL_ERROR_XDEV) {
 		// Renaming across devices is refused up front, without the wait the other errors take.
 		return hleLogError(Log::sceIo, result, "cannot rename across devices");
@@ -2318,6 +2591,36 @@ static u32 sceIoRename(const char *from, const char *to) {
 	if (result < 0)
 		WARN_LOG(Log::sceIo, "Could not move %s to %s", from, to);
 	return hleDelayResult(hleLogDebug(Log::sceIo, result), "file renamed", 1000);
+}
+
+static u32 sceIoRename(const char *from, const char *to) {
+	return IoRename(from, to, false);
+}
+
+// sceIoDevctl("ms0:", 0x02415830): a rename that takes the new name as a full path, so it can move
+// the file to another directory. The argument is { const char *oldPath, const char *newPath }, both
+// on the device. From fatms.prx (6.61, 08007108) and fatmsmod.prx (2.81, case at 08002dd4), which
+// resolve both paths, where sceIoRename resolves only the old one and keeps the new name in its
+// directory. The 6.61 XMB uses it, from dd_helper and the file browsers. It moves directories too,
+// and refuses an existing destination (pspautotests io/fatmsdevctl).
+static u32 IoRenameFullPaths(u32 argAddr, int argLen) {
+	if (argLen < 8 || !Memory::IsValid4AlignedRange(argAddr, 8)) {
+		return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT, "bad args");
+	}
+	const u32 oldAddr = Memory::ReadUnchecked_U32(argAddr);
+	const u32 newAddr = Memory::ReadUnchecked_U32(argAddr + 4);
+	if (!oldAddr || !newAddr || !Memory::IsValidNullTerminatedString(oldAddr) || !Memory::IsValidNullTerminatedString(newAddr)) {
+		return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT, "bad path");
+	}
+	const char *oldPath = Memory::GetCharPointerUnchecked(oldAddr);
+	const char *newPath = Memory::GetCharPointerUnchecked(newAddr);
+	// The paths are on the device: "ms0:/PSP/..." is refused (pspautotests io/fatmsdevctl).
+	if (strchr(oldPath, ':') || strchr(newPath, ':')) {
+		return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT, "device in path");
+	}
+	const std::string from = std::string("ms0:") + oldPath;
+	const std::string to = std::string("ms0:") + newPath;
+	return IoRename(from.c_str(), to.c_str(), true);
 }
 
 static u32 sceIoChdir(const char *dirname) {
@@ -2341,7 +2644,9 @@ static int sceIoChangeAsyncPriority(int id, int priority) {
 		return hleLogError(Log::sceIo, error, "bad file descriptor");
 	}
 
-	if (asyncThreads[id] && !asyncThreads[id]->Stopped()) {
+	// From SDK 4.02, -1 stays -1 and the thread takes on each submitter's priority (pspautotests io/async/async).
+	const bool inherit = priority == -1 && sceKernelGetCompiledSdkVersion() >= 0x04020000;
+	if (asyncThreads[id] && !asyncThreads[id]->Stopped() && !inherit) {
 		if (priority == -1) {
 			priority = KernelCurThreadPriority();
 		}
@@ -2374,12 +2679,33 @@ static u32 sceIoSetAsyncCallback(int id, u32 clbckId, u32 clbckArg) {
 	u32 error;
 	FileNode *f = __IoGetFd(id, error);
 	if (f) {
+		// 0 doesn't clear it (pspautotests io/async/async).
+		u32 cbError;
+		if (!kernelObjects.Get<PSPCallback>(clbckId, cbError)) {
+			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ILLEGAL_ARGUMENT, "not a callback");
+		}
 		f->callbackID = clbckId;
 		f->callbackArg = clbckArg;
 		return hleLogDebug(Log::sceIo, 0);
 	} else {
 		return hleLogError(Log::sceIo, error);
 	}
+}
+
+// See notes on timing in sceIoOpen.
+static int IoAsyncOpenDelayUs(const FileNode *f, const std::string &filename, int error) {
+	IFileSystem *sys = pspFileSystem.GetSystemFromFilename(filename);
+	if (!sys) {
+		return 80;
+	}
+	if (error == (int)SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND) {
+		return sys->Flags() & FileSystemFlags::UMD ? 6000 : 10000;
+	}
+	if (sys->DevType(f->handle) & (PSPDevType::BLOCK | PSPDevType::EMU_LBN)) {
+		// These are fast to open, no delay or even rescheduling happens.
+		return 80;
+	}
+	return sys->Flags() & FileSystemFlags::UMD ? 4000 : 10000;
 }
 
 static u32 sceIoOpenAsync(MIPSState *mips, const char *filename, int flags, int mode) {
@@ -2424,6 +2750,8 @@ static u32 sceIoOpenAsync(MIPSState *mips, const char *filename, int flags, int 
 	params.open.filenameAddr = PARAM(0);
 	params.open.flags = flags;
 	params.open.mode = mode;
+	// The game may reuse the filename buffer before the open runs.
+	params.open.delayUs = IoAsyncOpenDelayUs(f, filename, error);
 	IoStartAsyncThread(fd, f);
 
 	if (error != 0) {
@@ -2436,6 +2764,11 @@ static u32 sceIoOpenAsync(MIPSState *mips, const char *filename, int flags, int 
 	return hleLogDebug(Log::sceIo, fd);
 }
 
+// Later SDKs refuse a NULL result pointer before looking at the fd's state (pspautotests io/async/async).
+static bool IsMissingAsyncResultAddr(u32 address) {
+	return address == 0 && sceKernelGetCompiledSdkVersion() > 0x0506FFFF;
+}
+
 static u32 sceIoGetAsyncStat(int id, u32 poll, u32 address) {
 	u32 error;
 	FileNode *f = __IoGetFd(id, error);
@@ -2443,6 +2776,9 @@ static u32 sceIoGetAsyncStat(int id, u32 poll, u32 address) {
 		if (__IsInInterrupt()) {
 			DEBUG_LOG(Log::sceIo, "%lli = sceIoGetAsyncStat(%i, %i, %08x): illegal context", f->asyncResult, id, poll, address);
 			return SCE_KERNEL_ERROR_ILLEGAL_CONTEXT;
+		}
+		if (IsMissingAsyncResultAddr(address)) {
+			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "null result pointer");
 		}
 		if (f->pendingAsyncResult) {
 			if (poll) {
@@ -2459,11 +2795,7 @@ static u32 sceIoGetAsyncStat(int id, u32 poll, u32 address) {
 				__KernelWaitCurThread(WAITTYPE_ASYNCIO, f->GetUID(), address, 0, false, "io waited");
 			}
 		} else if (f->hasAsyncResult) {
-			if (!__KernelIsDispatchEnabled()) {
-				DEBUG_LOG(Log::sceIo, "%lli = sceIoGetAsyncStat(%i, %i, %08x): dispatch disabled", f->asyncResult, id, poll, address);
-				return SCE_KERNEL_ERROR_CAN_NOT_WAIT;
-			}
-
+			// A ready result is collected even with dispatch disabled (pspautotests io/async/async).
 			DEBUG_LOG(Log::sceIo, "%lli = sceIoGetAsyncStat(%i, %i, %08x)", f->asyncResult, id, poll, address);
 			if (Memory::IsValid4AlignedRange(address, 8)) {
 				Memory::WriteUnchecked_U64((u64)f->asyncResult, address);
@@ -2494,6 +2826,9 @@ static int sceIoWaitAsync(int id, u32 address) {
 		if (__IsInInterrupt()) {
 			return hleLogDebug(Log::sceIo, SCE_KERNEL_ERROR_ILLEGAL_CONTEXT, "illegal context");
 		}
+		if (IsMissingAsyncResultAddr(address)) {
+			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "null result pointer");
+		}
 		if (f->pendingAsyncResult) {
 			if (!__KernelIsDispatchEnabled()) {
 				return hleLogDebug(Log::sceIo, SCE_KERNEL_ERROR_CAN_NOT_WAIT, "dispatch disabled");
@@ -2502,9 +2837,6 @@ static int sceIoWaitAsync(int id, u32 address) {
 			__KernelWaitCurThread(WAITTYPE_ASYNCIO, f->GetUID(), address, 0, false, "io waited");
 			return hleLogDebug(Log::sceIo, 0, "waiting");
 		} else if (f->hasAsyncResult) {
-			if (!__KernelIsDispatchEnabled()) {
-				return hleLogDebug(Log::sceIo, SCE_KERNEL_ERROR_CAN_NOT_WAIT, "dispatch disabled");
-			}
 			if (Memory::IsValid4AlignedRange(address, 8)) {
 				Memory::WriteUnchecked_U64((u64)f->asyncResult, address);
 			}
@@ -2532,10 +2864,16 @@ static int sceIoWaitAsyncCB(int id, u32 address) {
 		if (__IsInInterrupt()) {
 			return hleLogWarning(Log::sceIo, SCE_KERNEL_ERROR_ILLEGAL_CONTEXT, "illegal context");
 		}
+		if (IsMissingAsyncResultAddr(address)) {
+			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "null result pointer");
+		}
+
+		if (f->pendingAsyncResult && !__KernelIsDispatchEnabled()) {
+			return hleLogDebug(Log::sceIo, SCE_KERNEL_ERROR_CAN_NOT_WAIT, "dispatch disabled");
+		}
 
 		hleCheckCurrentCallbacks();
 		if (f->pendingAsyncResult) {
-			// TODO: This seems to re-enable dispatch or something?
 			f->waitingThreads.push_back(__KernelGetCurThread());
 			__KernelWaitCurThread(WAITTYPE_ASYNCIO, f->GetUID(), address, 0, true, "io waited");
 			return hleLogDebug(Log::sceIo, 0, "waiting");
@@ -2562,6 +2900,12 @@ static u32 sceIoPollAsync(int id, u32 address) {
 	u32 error;
 	FileNode *f = __IoGetFd(id, error);
 	if (f) {
+		if (__IsInInterrupt()) {
+			return hleLogDebug(Log::sceIo, SCE_KERNEL_ERROR_ILLEGAL_CONTEXT, "illegal context");
+		}
+		if (IsMissingAsyncResultAddr(address)) {
+			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ILLEGAL_ADDR, "null result pointer");
+		}
 		if (f->pendingAsyncResult) {
 			return hleLogVerbose(Log::sceIo, 1, "not ready");
 		} else if (f->hasAsyncResult) {
@@ -2632,6 +2976,21 @@ public:
 private:
 	std::vector<std::string> shortNames_;
 };
+
+// Matches ms0:/PSP/SAVEDATA however the game spells it ("ms0:PSP/SAVEDATA", trailing slash...)
+static bool IsSaveDataRoot(std::string_view path) {
+	if (!startsWithNoCase(path, "ms0:")) {
+		return false;
+	}
+	path.remove_prefix(4);
+	while (!path.empty() && path.front() == '/') {
+		path.remove_prefix(1);
+	}
+	while (!path.empty() && path.back() == '/') {
+		path.remove_suffix(1);
+	}
+	return equalsNoCase(path, "PSP/SAVEDATA");
+}
 
 static u32 sceIoDopen(const char *path) {
 	if (!path) {
@@ -2704,7 +3063,20 @@ static u32 sceIoDopen(const char *path) {
 
 		dir->listing = filtered;
 	}
-	
+
+	// NHL 07 reads one SAVEDATA entry every other frame, three times over, before going online. With
+	// the hundreds of save folders an emulator memstick often has, that takes close to a minute.
+	if (PSP_CoreParameter().compat.flags().HideOtherGamesSaveData && IsSaveDataRoot(path)) {
+		const std::string discID = g_paramSFO.GetDiscID();
+		std::vector<PSPFileInfo> filtered;
+		for (const auto &entry : dir->listing) {
+			if (entry.name == "." || entry.name == ".." || startsWithNoCase(entry.name, discID)) {
+				filtered.push_back(entry);
+			}
+		}
+		dir->listing = filtered;
+	}
+
 	// TODO: The result is delayed only from the memstick, it seems.
 	return hleLogDebug(Log::sceIo, id);
 }
@@ -2750,21 +3122,23 @@ static u32 sceIoDread(MIPSState *mips, int id, u32 dirent_addr) {
 			// write d_private for supporting Custom BGM
 			// ref JPCSP https://code.google.com/p/jpcsp/source/detail?r=3468
 			if (Memory::IsValidAddress(entry->d_private)){
+				// What's written depends on the layout, so check each one's whole range below.
 				if (sceKernelGetCompiledSdkVersion() <= 0x0307FFFF){
 					// d_private is pointing to an area of unknown size
 					// - [0..12] "8.3" file name (null-terminated), could be empty.
 					// - [13..???] long file name (null-terminated)
-
-					strcpy_limit((char*)Memory::GetPointerUnchecked(entry->d_private), shortName.c_str(), 13);
-					strcpy_limit((char*)Memory::GetPointerUnchecked(entry->d_private + 13), (const char*)entry->d_name, ARRAY_SIZE(entry->d_name));
+					if (Memory::IsValidRange(entry->d_private, 13 + (u32)ARRAY_SIZE(entry->d_name))) {
+						strcpy_limit((char*)Memory::GetPointerUnchecked(entry->d_private), shortName.c_str(), 13);
+						strcpy_limit((char*)Memory::GetPointerUnchecked(entry->d_private + 13), (const char*)entry->d_name, ARRAY_SIZE(entry->d_name));
+					}
 				}
 				else {
 					// d_private is pointing to an area of total size 1044
 					// - [0..3] size of area
 					// - [4..19] "8.3" file name (null-terminated), could be empty.
 					// - [20..???] long file name (null-terminated)
-					auto size = Memory::ReadUnchecked_U32(entry->d_private);
-					if (size >= 1044) {
+					auto size = Memory::IsValidRange(entry->d_private, 4) ? Memory::ReadUnchecked_U32(entry->d_private) : 0;
+					if (size >= 1044 && Memory::IsValidRange(entry->d_private, 1044)) {
 						strcpy_limit((char*)Memory::GetPointerUnchecked(entry->d_private + 4), shortName.c_str(), 16);
 						strcpy_limit((char*)Memory::GetPointerUnchecked(entry->d_private + 20), (const char*)entry->d_name, ARRAY_SIZE(entry->d_name));
 					}
@@ -2886,6 +3260,25 @@ static u32 IoOpenFatComponentPath(u32 argAddr, int argLen) {
 	}
 	asyncParams[id].priority = asyncDefaultPriority;
 	return hleLogDebug(Log::sceIo, id, "%s", path.c_str());
+}
+
+// sceIoDevctl("ms0:", 0x02415862): sceIoMkdir with the path given as UTF-16 components (see
+// IoOpenFatSearch). The argument is { path list, mode, options }. music_common.prx (2.81) uses it
+// for a path it has no 8-bit name for. From fatmsmod.prx (2.81, 08004018): FAT request 0x62, which
+// runs sceIoMkdir's handler.
+static u32 IoMkdirFatComponentPath(u32 argAddr, int argLen) {
+	if (argLen < 12 || !Memory::IsValid4AlignedRange(argAddr, 12)) {
+		return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT, "bad args");
+	}
+	const u32 pathListAddr = Memory::ReadUnchecked_U32(argAddr);
+	std::string path;
+	if (!pathListAddr || !ReadFatComponentPath(pathListAddr, &path)) {
+		return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT, "bad path");
+	}
+	if (!pspFileSystem.MkDir(path)) {
+		return hleDelayResult(hleLogWarning(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_FILE_ALREADY_EXISTS, "%s", path.c_str()), "mkdir", 1000);
+	}
+	return hleDelayResult(hleLogDebug(Log::sceIo, 0, "%s", path.c_str()), "mkdir", 1000);
 }
 
 // Case-insensitive, like FAT. Only * and ?.
@@ -3082,7 +3475,7 @@ int __IoIoctl(u32 id, u32 cmd, u32 indataPtr, u32 inlen, u32 outdataPtr, u32 out
 		u8 pgd_header[0x90]{};
 		u8 pgd_magic[4] = {0x00, 0x50, 0x47, 0x44};
 
-		if (Memory::IsValidAddress(indataPtr) && inlen == 16) {
+		if (Memory::IsValidRange(indataPtr, 16) && inlen == 16) {
 			memcpy(keybuf, Memory::GetPointerUnchecked(indataPtr), 16);
 			key_ptr = keybuf;
 		}else{
@@ -3093,6 +3486,11 @@ int __IoIoctl(u32 id, u32 cmd, u32 indataPtr, u32 inlen, u32 outdataPtr, u32 out
 		pspFileSystem.SeekFile(f->handle, (s32)f->pgd_offset, FILEMOVE_BEGIN);
 		pspFileSystem.ReadFile(f->handle, pgd_header, 0x90);
 		KirkState *kirk = __ChnnlsvKirkState();
+		// Calling this again would otherwise leak the previous one.
+		if (f->pgdInfo) {
+			pgd_close(f->pgdInfo);
+			f->pgdInfo = nullptr;
+		}
 		f->pgdInfo = pgd_open(kirk, pgd_header, 2, key_ptr);
 		if (!f->pgdInfo) {
 			f->npdrm = false;
@@ -3176,14 +3574,16 @@ int __IoIoctl(u32 id, u32 cmd, u32 indataPtr, u32 inlen, u32 outdataPtr, u32 out
 			u32_le whence;
 		};
 		if (Memory::IsValidRange(indataPtr, sizeof(SeekInfo)) && inlen >= 4) {
-			const auto seekInfo = PSPPointer<SeekInfo>::Create(indataPtr);
+			// Copied out: indataPtr need not be aligned, and a misaligned u64 read faults on 32-bit ARM.
+			SeekInfo seekInfo;
+			Memory::Memcpy(&seekInfo, indataPtr, sizeof(seekInfo), "IoctlSeek");
 			FileMove seek;
-			s64 newPos = __IoLseekDest(f, seekInfo->offset, seekInfo->whence, seek);
+			s64 newPos = __IoLseekDest(f, seekInfo.offset, seekInfo.whence, seek);
 			if (newPos < 0 || newPos > f->FileInfo().size) {
 				// Not allowed to seek past the end of the file with this API.
 				return SCE_KERNEL_ERROR_ERRNO_IO_ERROR;
 			}
-			pspFileSystem.SeekFile(f->handle, (s32)seekInfo->offset, seek);
+			pspFileSystem.SeekFile(f->handle, (s32)seekInfo.offset, seek);
 		} else {
 			return SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT;
 		}
@@ -3275,21 +3675,24 @@ int __IoIoctl(u32 id, u32 cmd, u32 indataPtr, u32 inlen, u32 outdataPtr, u32 out
 		//if (GetIOTimingMethod() == IOTIMING_REALISTIC) // Need a check for io timing method?
 		usec += 15000;// Fantasy Golf Pangya Portable(KS) needs a delay over 15000us.
 
-		if (Memory::IsValidAddress(indataPtr) && inlen >= 4) {
+		// The whole struct is read, whatever inlen says.
+		if (Memory::IsValidRange(indataPtr, 16) && inlen >= 4) {
 			struct SeekInfo {
 				u64_le offset;
 				u32_le unk;
 				u32_le whence;
 			};
-			const auto seekInfo = PSPPointer<SeekInfo>::Create(indataPtr);
+			// Copied out: indataPtr need not be aligned, and a misaligned u64 read faults on 32-bit ARM.
+			SeekInfo seekInfo;
+			Memory::Memcpy(&seekInfo, indataPtr, sizeof(seekInfo), "IoctlSeek");
 			FileMove seek;
-			s64 newPos = __IoLseekDest(f, seekInfo->offset, seekInfo->whence, seek);
+			s64 newPos = __IoLseekDest(f, seekInfo.offset, seekInfo.whence, seek);
 			// Position is in sectors, don't forget.
 			if (newPos < 0 || newPos > f->FileInfo().size) {
 				// Not allowed to seek past the end of the file with this API.
 				return SCE_KERNEL_ERROR_ERRNO_INVALID_FILE_SIZE;
 			}
-			pspFileSystem.SeekFile(f->handle, (s32)seekInfo->offset, seek);
+			pspFileSystem.SeekFile(f->handle, (s32)seekInfo.offset, seek);
 		} else {
 			return SCE_KERNEL_ERROR_ERRNO_INVALID_ARGUMENT;
 		}
@@ -3311,6 +3714,34 @@ int __IoIoctl(u32 id, u32 cmd, u32 indataPtr, u32 inlen, u32 outdataPtr, u32 out
 		}
 		Memory::WriteUnchecked_U32(cmd == 0x02125008 ? 1 : 0, outdataPtr);
 		return 0;
+
+	// The 0x60-byte system information block the driver read from the stick (its own copy, for an
+	// MS Pro, which 0x02125802 says we are). The camera plugin takes the 16 bytes at 0xC (assembly
+	// date, serial number, maker and model) as the stick's identity and refuses a stick without one,
+	// so these must be stable. Laid out like an MS Pro's system information, values made up.
+	case 0x02125803:
+	{
+		usec = 0;
+		if (!startsWithNoCase(f->fullpath, "msstor")) {
+			return hleLogError(Log::sceIo, SCE_KERNEL_ERROR_ERRNO_FUNCTION_NOT_SUPPORTED, "msstor ioctl on %s", f->fullpath.c_str());
+		}
+		if (!Memory::IsValidRange(outdataPtr, 0x60) || outlen < 0x60) {
+			return SCE_ERROR_MSSTOR_BAD_PARAMS;
+		}
+		u8 info[0x60]{};
+		info[0x00] = 0x02;  // Class: MS Pro.
+		info[0x09] = 0x02;  // Page size, big endian: 0x200.
+		// Assembly date: time zone, then 2012-01-01 00:00:00 (year big endian).
+		static const u8 assemblyDate[8] = { 0x00, 0x07, 0xDC, 0x01, 0x01, 0x00, 0x00, 0x00 };
+		memcpy(info + 0x0C, assemblyDate, sizeof(assemblyDate));
+		// Serial number, big endian.
+		info[0x14] = 0x50;
+		info[0x15] = 0x50;
+		info[0x16] = 0x53;
+		info[0x17] = 0x50;
+		Memory::Memcpy(outdataPtr, info, sizeof(info), "MsstorSystemInfo");
+		return 0;
+	}
 
 	default:
 		{
@@ -3375,26 +3806,25 @@ static u32 sceIoIoctlAsync(u32 id, u32 cmd, u32 indataPtr, u32 inlen, u32 outdat
 static u32 sceIoGetFdList(u32 outAddr, int outSize, u32 fdNumAddr) {
 	WARN_LOG(Log::sceIo, "sceIoGetFdList(%08x, %i, %08x)", outAddr, outSize, fdNumAddr);
 
-	auto out = PSPPointer<SceUID_le>::Create(outAddr);
 	int count = 0;
+	// outSize comes from the game, so check each entry's address.
+	auto add = [&](int fd) {
+		if (count < outSize && Memory::IsValidRange(outAddr + count * 4, 4)) {
+			Memory::WriteUnchecked_U32(fd, outAddr + count * 4);
+		}
+		++count;
+	};
 
 	// Always have the first three.
 	for (int i = 0; i < PSP_MIN_FD; ++i) {
 		// TODO: Technically it seems like these are fixed ids > PSP_COUNT_FDS.
-		if (count < outSize && out.IsValid()) {
-			out[count] = i;
-		}
-		++count;
+		add(i);
 	}
 
 	for (int i = PSP_MIN_FD; i < PSP_COUNT_FDS; ++i) {
-		if (fds[i] == 0) {
-			continue;
+		if (fds[i] != 0) {
+			add(i);
 		}
-		if (count < outSize && out.IsValid()) {
-			out[count] = i;
-		}
-		++count;
 	}
 
 	if (Memory::IsValidRange(fdNumAddr, 4))
@@ -3461,30 +3891,15 @@ static int IoAsyncFinish(MIPSState *mips, int id) {
 			break;
 
 		case IoAsyncOp::OPEN:
-		{
-			// See notes on timing in sceIoOpen.
-			if (!Memory::IsValidNullTerminatedString(params.open.filenameAddr)) {
-				// Bad
-				ERROR_LOG(Log::sceIo, "Bad pointer to filename %08x", params.open.filenameAddr);
-				us = 80;
-				break;
-			}
-			const std::string filename = Memory::GetCharPointerUnchecked(params.open.filenameAddr);
-			IFileSystem *sys = pspFileSystem.GetSystemFromFilename(filename);
-			if (sys) {
-				if (f->asyncResult == (int)SCE_KERNEL_ERROR_ERRNO_FILE_NOT_FOUND) {
-					us = sys->Flags() & FileSystemFlags::UMD ? 6000 : 10000;
-				} else if (sys->DevType(f->handle) & (PSPDevType::BLOCK | PSPDevType::EMU_LBN)) {
-					// These are fast to open, no delay or even rescheduling happens.
-					us = 80;
-				} else {
-					us = sys->Flags() & FileSystemFlags::UMD ? 4000 : 10000;
-				}
+			if (params.open.delayUs >= 0) {
+				us = params.open.delayUs;
+			} else if (Memory::IsValidNullTerminatedString(params.open.filenameAddr)) {
+				us = IoAsyncOpenDelayUs(f, Memory::GetCharPointerUnchecked(params.open.filenameAddr), (int)f->asyncResult);
 			} else {
+				ERROR_LOG(Log::sceIo, "Bad pointer to filename %08x", params.open.filenameAddr);
 				us = 80;
 			}
 			break;
-		}
 
 		case IoAsyncOp::CLOSE:
 			f->asyncResult = 0;

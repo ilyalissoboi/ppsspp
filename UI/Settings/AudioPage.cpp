@@ -22,7 +22,6 @@
 
 #include "Common/Audio/AudioBackend.h"
 #include "Common/Data/Text/I18n.h"
-#include "Common/Log.h"
 #include "Common/StringUtils.h"
 #include "Common/System/System.h"
 #include "Common/TimeUtil.h"
@@ -31,9 +30,10 @@
 #include "Core/Config.h"
 #include "Core/ConfigValues.h"
 #include "Core/HLE/sceUsbMic.h"
+#include "UI/AudioCommon.h"
 #include "UI/BackgroundAudio.h"
+#include "UI/FirmwareSounds.h"
 #include "UI/SettingsPage.h"
-#include "UI/Settings/MainSettingsPages.h"
 
 #if PPSSPP_PLATFORM(ANDROID)
 #include "android/jni/AndroidAudio.h"
@@ -84,10 +84,19 @@ void BuildAudioSettings(SettingsPage *page) {
 		// Audio preview
 		PlayUISound(UI::UISound::CONFIRM);
 	});
+	// The PSP firmware's sounds, from an installed firmware dump, so greyed out without one.
+	// (Checked here and not every frame in EnabledFunc, since it looks for a file.)
+	const bool firmwareSoundsAvailable = FirmwareSounds::Available();
+	page->Setting(&g_Config.iUISoundStyle).EnabledFunc([firmwareSoundsAvailable] {
+		return g_Config.bUISound && firmwareSoundsAvailable;
+	}).OnChange([](EventParams &e) {
+		g_BackgroundAudio.SFX().ReloadSamples();
+	});
 
 	page->Setting(&g_Config.iGamePreviewVolume);
-
-	bool sdlAudio = false;
+#ifdef PPSSPP_HAS_MUTE_ON_LOST_FOCUS
+	page->Setting(&g_Config.bMuteOnLostFocus);
+#endif
 
 #if defined(SDL)
 	page->Header("Audio backend");
@@ -100,14 +109,13 @@ void BuildAudioSettings(SettingsPage *page) {
 		}
 		System_Notify(SystemNotification::AUDIO_RESET_DEVICE);
 	});
-	sdlAudio = true;
 
 	static const int bufferSizes[] = {128, 256, 512, 1024, 2048};
-	page->IntSlider(&g_Config.iSDLAudioBufferSize, 0, 2048, "Buffer size").Default(256).RestrictTo(bufferSizes, ARRAY_SIZE(bufferSizes));
-	page->Hint({ I18NCat::DIALOG, "This change will not take effect until PPSSPP is restarted." });
-#endif
+	page->IntSlider(&g_Config.iSDLAudioBufferSize, 0, 2048, "Buffer size").Default(256).RestrictTo(bufferSizes, ARRAY_SIZE(bufferSizes)).Hint({ I18NCat::DIALOG, "This change will not take effect until PPSSPP is restarted." });
+	page->Setting(&g_Config.bAutoSwitchAudioDevice);
 
-#if PPSSPP_PLATFORM(WINDOWS)
+#elif PPSSPP_PLATFORM(WINDOWS)
+
 	extern AudioBackend *g_audioBackend;
 
 	std::vector<std::string> audioDeviceNames;
@@ -140,14 +148,9 @@ void BuildAudioSettings(SettingsPage *page) {
 		});
 	}
 
-#else
-	if (sdlAudio) {
-		page->Setting(&g_Config.bAutoSwitchAudioDevice);
-	} else {
-		page->Header("Audio backend");
-	}
+#elif PPSSPP_PLATFORM(ANDROID)
 
-#if PPSSPP_PLATFORM(ANDROID)
+	page->Header("Audio backend");
 	page->Setting(&g_Config.bExtraAudioBuffering);
 
 	auto restartAudio = [](UI::EventParams &) {
@@ -155,20 +158,18 @@ void BuildAudioSettings(SettingsPage *page) {
 	};
 	// AAudio isn't stable before Android 8.1, so there it's always OpenSL ES.
 	if (System_GetPropertyInt(SYSPROP_SYSTEMVERSION) >= 27) {
-		page->Setting(&g_Config.iAndroidAudioApi).OnChange(restartAudio);
-		page->Hint({ I18NCat::AUDIO, "AudioApiHint", "Try the other one if you have no sound or other audio problems." });
+		page->Setting(&g_Config.iAndroidAudioApi).OnChange(restartAudio).Hint({ I18NCat::AUDIO, "AudioApiHint", "Try the other one if you have no sound or other audio problems." });
 
 		page->Setting(&g_Config.bAndroidAudioMMap).OnChange(restartAudio).EnabledFunc([]() {
 			return g_Config.iAndroidAudioApi == (int)AndroidAudioApi::AAUDIO;
-		});
-		page->Hint({ I18NCat::AUDIO, "AudioMMapHint", "Lowest audio delay. On some devices, it causes silence over Bluetooth or other connected audio devices. Turn it off if you get no sound." });
+		}).Hint({ I18NCat::AUDIO, "AudioMMapHint", "Lowest audio delay. On some devices, it causes silence over Bluetooth or other connected audio devices. Turn it off if you get no sound." });
 	}
 	// Show Oboe debug info
 	const std::string audioErrorStr = AndroidAudio_GetErrorString(g_audioState);
 	if (!audioErrorStr.empty()) {
 		page->Info("Audio Error", audioErrorStr);
 	}
-#endif
+
 #endif
 
 	std::vector<std::string> micList = Microphone::getDeviceList();

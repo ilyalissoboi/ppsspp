@@ -145,7 +145,7 @@ static void LaunchFile(ScreenManager *screenManager, Screen *currentScreen, cons
 			// Show the savedata popup, why not?
 			waitForParamSFO();
 			std::string title = SanitizeString(info->GetTitle(), StringRestriction::NoLineBreaksOrSpecials, 0, 200);
-			screenManager->push(new SavedataPopupScreen(Path(), path, title));
+			screenManager->push(new SavedataPopupScreen(Path(), path, true, title));
 			return;
 		}
 		case IdentifiedFileType::PSP_PBP:
@@ -223,13 +223,13 @@ bool MainScreen::WantsTextInput() const {
 
 
 #if PPSSPP_PLATFORM(IOS)
-constexpr std::string_view getGamesUri = "https://www.ppsspp.org/getgames_ios";
-constexpr std::string_view getHomebrewUri = "https://www.ppsspp.org/gethomebrew_ios";
+constexpr std::string_view getGamesUri = "https://www.ppsspp.org/getgames_ios/";
+constexpr std::string_view getHomebrewUri = "https://www.ppsspp.org/gethomebrew_ios/";
 #else
-constexpr std::string_view getGamesUri = "https://www.ppsspp.org/getgames";
-constexpr std::string_view getHomebrewUri = "https://www.ppsspp.org/gethomebrew";
+constexpr std::string_view getGamesUri = "https://www.ppsspp.org/getgames/";
+constexpr std::string_view getHomebrewUri = "https://www.ppsspp.org/gethomebrew/";
 #endif
-constexpr std::string_view remoteGamesUri = "https://www.ppsspp.org/docs/reference/disc-streaming";
+constexpr std::string_view remoteGamesUri = "https://www.ppsspp.org/docs/reference/disc-streaming/";
 
 void MainScreen::CreateRecentTab() {
 	using namespace UI;
@@ -258,9 +258,9 @@ void MainScreen::CreateRecentTab() {
 	tabRecentGames->OnHighlight.Handle(this, &MainScreen::OnGameHighlight);
 }
 
-GameBrowser *MainScreen::CreateBrowserTab(const Path &path, std::string_view title, std::string_view howToTitle, std::string_view howToUri, BrowseFlags browseFlags, int *viewMode, float *scrollPos) {
+GameBrowser *MainScreen::CreateBrowserTab(const Path &path, std::string_view title, std::string_view howToTitle, std::string_view howToUri, BrowseFlags browseFlags, int *viewMode, float *scrollPos, I18NCat titleCat) {
 	using namespace UI;
-	auto mm = GetI18NCategory(I18NCat::MAINMENU);
+	auto mm = GetI18NCategory(titleCat);
 
 	const bool portrait = GetDeviceOrientation() == DeviceOrientation::Portrait;
 
@@ -330,12 +330,10 @@ public:
 		const bool tiny = versionString.size() > 10;
 
 		const FontStyle *style = GetTextStyle(dc, tiny ? TextSize::Tiny : TextSize::Small);
-		dc.SetFontStyle(*style);
-		dc.DrawText(versionString,
+		dc.DrawText(*style, versionString,
 			bounds_.x + iconImg->w + 8,
 			bounds_.y + logoImg->h + (tiny ? 8 : 6),
 			dc.GetTheme().infoStyle.fgColor);
-		dc.SetFontStyle(dc.GetTheme().uiFont);
 	}
 
 	void GetContentDimensions(const UIContext &dc, float &w, float &h) const override {
@@ -386,7 +384,7 @@ void MainScreen::CreateMainButtons(UI::LinearLayout *parent, bool portrait) {
 			gold->SetImageScale(0.6f);  // for the left icon.
 			gold->SetShine(true);
 		}
-		parent->ApplyRoundCorners();
+		parent->SetRoundCorners();
 		return;
 	} else {
 		ChoiceGroupList *buttons = parent->Add(new ChoiceGroupList());
@@ -445,7 +443,7 @@ void MainScreen::CreateViews() {
 	// Thie is the true root, leaves room for persistent notifications.
 	root_ = new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, FILL_PARENT));
 
-	tabHolder_ = new TabHolder(ORIENT_HORIZONTAL, 64, TabHolderFlags::Default, nullptr, nullptr, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 1.0f));
+	tabHolder_ = new TabHolder(ORIENT_HORIZONTAL, 64, TabHolderFlags::Default, nullptr, nullptr, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 1.0f, Margins(12, vertical ? 0 : 12, 0, 0)));
 	ViewGroup *leftColumn = tabHolder_;
 	tabHolder_->SetTag("MainScreenGames");
 	gameBrowsers_.clear();
@@ -473,20 +471,26 @@ void MainScreen::CreateViews() {
 
 		if (g_Config.bRemoteTab && !g_Config.sLastRemoteISOServer.empty()) {
 			Path remotePath(FormatRemoteISOUrl(g_Config.sLastRemoteISOServer.c_str(), g_Config.iLastRemoteISOPort, RemoteSubdir().c_str()));
-			GameBrowser *remoteBrowser = CreateBrowserTab(remotePath, "Remote disc streaming", "Remote disc streaming", remoteGamesUri, BrowseFlags::NAVIGATE, &g_Config.iGameBrowserView4, &g_Config.fRemoteScrollPosition);
+			GameBrowser *remoteBrowser = CreateBrowserTab(remotePath, "Remote disc streaming", "Remote disc streaming", remoteGamesUri, BrowseFlags::NAVIGATE, &g_Config.iGameBrowserView4, &g_Config.fRemoteScrollPosition, I18NCat::REMOTEISO);
 			remoteBrowser->SetHomePath(remotePath);
 		}
 
 		if (g_lastMainScreenTab >= 0 && g_lastMainScreenHadRecent == showRecent) {
 			tabHolder_->SetCurrentTab(g_lastMainScreenTab, true);
-		} else if (g_recentFiles.HasAny()) {
-			tabHolder_->SetCurrentTab(std::clamp(g_Config.iDefaultTab, 0, g_Config.bRemoteTab ? 3 : 2), true);
-		} else if (g_Config.iMaxRecent > 0) {
-			tabHolder_->SetCurrentTab(1, true);	
+		} else {
+			// 0 is Recent, 1 is Games, 2 is Homebrew & Demos.
+			int defaultTab = std::clamp(g_Config.iDefaultTab, 0, 2);
+			if (defaultTab == 0 && (!showRecent || !g_recentFiles.HasAny())) {
+				// Nothing to show in Recent.
+				defaultTab = 1;
+			}
+			// Without the Recent tab, the others move down one.
+			tabHolder_->SetCurrentTab(showRecent ? defaultTab : defaultTab - 1, true);
 		}
 
 		if (backFromStore_ || showHomebrewTab) {
-			tabHolder_->SetCurrentTab(2, true);
+			// After Games, which is first if there's no Recent tab.
+			tabHolder_->SetCurrentTab(showRecent ? 2 : 1, true);
 			backFromStore_ = false;
 			showHomebrewTab = false;
 		}
@@ -532,16 +536,18 @@ void MainScreen::CreateViews() {
 	}
 
 	if (vertical) {
-		LinearLayout *header = new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(8, 8, 8, 16)));
-		header->SetSpacing(5.0f);
+		LinearLayout *header = new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, Margins(0, 24, 0, 24)));
+		header->SetSpacing(4.0f);
 		header->Add(new LogoView(true, new LinearLayoutParams(1.0f)));
 
 		LinearLayout *buttonGroup = new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT, 1.0f, UI::Gravity::G_VCENTER));
 
+		buttonGroup->SetPadding(Margins(0, 0, 0, 12));
+
 		CreateMainButtons(buttonGroup, vertical);
 		header->Add(buttonGroup);
 
-		LinearLayout *rootLayout = new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(1.0f));
+		LinearLayout *rootLayout = new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(1.0f, Margins(12, 0, 12, 0)));
 		rootLayout->SetSpacing(0.0f);
 
 		leftColumn->ReplaceLayoutParams(new LinearLayoutParams(1.0f));
@@ -551,7 +557,7 @@ void MainScreen::CreateViews() {
 
 		// no space for a fullscreen button!
 	} else {
-		const Margins actionMenuMargins(0, 10, 10, 0);
+		const Margins actionMenuMargins(0, 12, 12, 0);
 		ViewGroup *rightColumn = new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(320, FILL_PARENT, actionMenuMargins));
 		LinearLayout *rightColumnItems = new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT));
 		rightColumnItems->SetSpacing(0.0f);
@@ -559,7 +565,7 @@ void MainScreen::CreateViews() {
 
 		if (System_GetPropertyInt(SYSPROP_DEVICE_TYPE) == DEVICE_TYPE_DESKTOP) {
 			auto gr = GetI18NCategory(I18NCat::GRAPHICS);
-			Button *fullscreenButton = logo->Add(new Button("", ImageID(), new AnchorLayoutParams(48, 48, NONE, 0, 0, NONE, Centering::None)));
+			Button *fullscreenButton = logo->Add(new Button("", ImageID(), new AnchorLayoutParams(52, 52, NONE, 0, 0, NONE, Centering::None)));
 			fullscreenButton->SetIgnoreText(true);
 			fullscreenButton->OnClick.Add([](UI::EventParams &e) {
 				g_Config.bFullScreen = !g_Config.bFullScreen;
@@ -568,6 +574,7 @@ void MainScreen::CreateViews() {
 			fullscreenButton->SetImageIDFunc([]() {
 				return g_Config.bFullScreen ? ImageID("I_RESTORE") : ImageID("I_FULLSCREEN");
 			});
+			fullscreenButton->SetRoundCorners();
 		}
 		rightColumnItems->Add(logo);
 
@@ -593,13 +600,13 @@ void MainScreen::CreateViews() {
 	const UI::Drawable dismissableBackground = screenManager()->getUIContext()->GetTheme().itemDownStyle.background;
 
 	auto CreateDismissableBar = [this, dismissableBackground](std::string_view message, std::string_view action, std::function<void()> onDismiss) {
-		Margins margins(0, 0);
+		Margins margins(12, 12);
 		UI::LinearLayout *bar = new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, margins));
+		bar->SetPadding(Margins(12, 8, 8, 8));
 
-		UI::Margins textMargins(10, 5);
-		UI::Margins buttonMargins(5, 0);
+		UI::Margins textMargins(0, 0);
+		UI::Margins buttonMargins(0, 0);
 		UI::Drawable solid(dismissableBackground);
-		bar->SetSpacing(5.0f);
 		bar->SetBG(solid);
 
 		bar->Add(new TextView(message, FLAG_WRAP_TEXT, false, new LinearLayoutParams(1.0f, UI::Gravity::G_VCENTER, textMargins)));
@@ -612,6 +619,8 @@ void MainScreen::CreateViews() {
 			onDismiss();
 			RecreateViews();
 		});
+
+		bar->SetRoundCorners();
 		return bar;
 	};
 
@@ -669,6 +678,14 @@ bool MainScreen::key(const KeyInput &key) {
 	}
 	#endif
 	return true;
+}
+
+void MainScreen::RefreshGamesTab() {
+	// Games comes after Recent, when that's shown.
+	const size_t gamesTab = recentTabShown_ ? 1 : 0;
+	if (gamesTab < gameBrowsers_.size()) {
+		gameBrowsers_[gamesTab]->RequestRefresh();
+	}
 }
 
 void MainScreen::OnAllowStorage(UI::EventParams &e) {
@@ -824,8 +841,10 @@ void MainScreen::OnGameHighlight(UI::EventParams &e) {
 			}
 		}
 		highlightedGamePath_.clear();
-		if ((focusFlags & FocusFlags::CAUSE_FOCUS_MOVE) || (focusFlags & FocusFlags::CAUSE_KB_FOCUS_DISABLED)) {
-			// Focus moved to another game, so we want to fade out so we can fade in the new one.
+		// Focus moved to another game or view, or the mouse or a touch took it (which focuses what was
+		// clicked before it turns keyboard focus off, so that's CAUSE_OTHER): fade the music out with
+		// the background. Not on a screen change, so it keeps playing on the game's details screen.
+		if (focusFlags & (FocusFlags::CAUSE_FOCUS_MOVE | FocusFlags::CAUSE_KB_FOCUS_DISABLED | FocusFlags::CAUSE_OTHER)) {
 			g_BackgroundAudio.SetGame(Path());
 		}
 		return;
@@ -920,9 +939,7 @@ void MainScreen::dialogFinished(const Screen *dialog, DialogResult result) {
 		}
 	} else if (tag == "InstallZip") {
 		INFO_LOG(Log::System, "InstallZip finished, refreshing");
-		if (gameBrowsers_.size() >= 2) {
-			gameBrowsers_[1]->RequestRefresh();
-		}
+		RefreshGamesTab();
 	} else if (tag == "IAP") {
 		// Gold status may have changed.
 		RecreateViews();
@@ -931,57 +948,66 @@ void MainScreen::dialogFinished(const Screen *dialog, DialogResult result) {
 		RecreateViews();
 	} else if (tag == "SavedataPopup") {
 		// We must have come from the file browser tab.
-		if (gameBrowsers_.size() >= 2) {
-			gameBrowsers_[1]->RequestRefresh();
-		}
+		RefreshGamesTab();
 	}
 }
 
-void UmdReplaceScreen::CreateViews() {
+std::string_view UmdReplaceScreen::GetTitle() const {
+	auto pa = GetI18NCategory(I18NCat::PAUSE);
+	return insert_ ? pa->T("Insert UMD") : pa->T("Switch UMD");
+}
+
+void UmdReplaceScreen::CreateContentViews(UI::ViewGroup *parent) {
 	using namespace UI;
-	Margins actionMenuMargins(0, 100, 15, 0);
 	auto mm = GetI18NCategory(I18NCat::MAINMENU);
-	auto di = GetI18NCategory(I18NCat::DIALOG);
 
 	const bool portrait = GetDeviceOrientation() == DeviceOrientation::Portrait;
 
-	TabHolder *leftColumn = new TabHolder(ORIENT_HORIZONTAL, 64, TabHolderFlags::Default, nullptr, nullptr, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 1.0));
-	leftColumn->SetTag("UmdReplace");
-	leftColumn->SetClip(true);
-
-	ViewGroup *rightColumn = new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(270, FILL_PARENT, actionMenuMargins));
-	LinearLayout *rightColumnItems = new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT));
-	rightColumnItems->SetSpacing(0.0f);
-	rightColumn->Add(rightColumnItems);
+	TabHolder *tabs = new TabHolder(ORIENT_HORIZONTAL, 64, TabHolderFlags::Default, nullptr, nullptr, new LinearLayoutParams(FILL_PARENT, FILL_PARENT, 1.0f));
+	tabs->SetTag("UmdReplace");
+	tabs->SetClip(true);
+	parent->Add(tabs);
 
 	if (g_Config.iMaxRecent > 0) {
 		ScrollView *scrollRecentGames = new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT));
 		scrollRecentGames->SetTag("UmdReplaceRecentGames");
 		GameBrowser *tabRecentGames = new GameBrowser(GetRequesterToken(),
-			Path("!RECENT"), BrowseFlags::NONE, portrait, &g_Config.iGameBrowserView1, screenManager(), "", "",
+			Path("!RECENT"), BrowseFlags::UMDS_ONLY, portrait, &g_Config.iGameBrowserView1, screenManager(), "", "",
 			new LinearLayoutParams(FILL_PARENT, FILL_PARENT));
 		scrollRecentGames->Add(tabRecentGames);
-		leftColumn->AddTab(mm->T("Recent"), ImageID::invalid(), scrollRecentGames);
+		tabs->AddTab(mm->T("Recent"), ImageID::invalid(), scrollRecentGames);
 		tabRecentGames->OnChoice.Handle(this, &UmdReplaceScreen::OnGameSelected);
 		tabRecentGames->OnHoldChoice.Handle(this, &UmdReplaceScreen::OnGameSelected);
 	}
 	ScrollView *scrollAllGames = new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT));
 	scrollAllGames->SetTag("UmdReplaceAllGames");
 
-	GameBrowser *tabAllGames = new GameBrowser(GetRequesterToken(), Path(g_Config.currentDirectory), BrowseFlags::STANDARD, portrait, &g_Config.iGameBrowserView2, screenManager(),
-		mm->T("How to get games"), "https://www.ppsspp.org/getgames.html",
-		new LinearLayoutParams(FILL_PARENT, FILL_PARENT));
+	GameBrowser *tabAllGames = new GameBrowser(GetRequesterToken(), Path(g_Config.currentDirectory), BrowseFlags::STANDARD | BrowseFlags::UMDS_ONLY, portrait, &g_Config.iGameBrowserView2, screenManager(),
+		"", "", new LinearLayoutParams(FILL_PARENT, FILL_PARENT));
 
 	scrollAllGames->Add(tabAllGames);
 
-	leftColumn->AddTab(mm->T("Games"), ImageID::invalid(), scrollAllGames);
+	tabs->AddTab(mm->T("Games"), ImageID::invalid(), scrollAllGames);
 
 	tabAllGames->OnChoice.Handle(this, &UmdReplaceScreen::OnGameSelected);
 
 	tabAllGames->OnHoldChoice.Handle(this, &UmdReplaceScreen::OnGameSelected);
 
+	if (g_recentFiles.HasAny()) {
+		tabs->SetCurrentTab(0, true);
+	} else if (g_Config.iMaxRecent > 0) {
+		tabs->SetCurrentTab(1, true);
+	}
+}
+
+void UmdReplaceScreen::CreateSettingsViews(UI::ViewGroup *parent, bool inPopup) {
+	using namespace UI;
+	auto mm = GetI18NCategory(I18NCat::MAINMENU);
+
 	if (System_GetPropertyBool(SYSPROP_HAS_FILE_BROWSER)) {
-		rightColumnItems->Add(new Choice(mm->T("Load", "Load...")))->OnClick.Add([&](UI::EventParams &e) {
+		ChoiceGroupList *settings = parent->Add(new ChoiceGroupList());
+		ChoiceGroup *choices = settings->Add(new ChoiceGroup());
+		choices->Add(new Choice(mm->T("Load", "Load..."), ImageID("I_FOLDER_OPEN")))->OnClick.Add([this](UI::EventParams &e) {
 			auto mm = GetI18NCategory(I18NCat::MAINMENU);
 			System_BrowseForFile(GetRequesterToken(), mm->T("Load"), BrowseFileType::BOOTABLE, [this](std::string_view value, int) {
 				UseDisc(Path(value));
@@ -989,20 +1015,6 @@ void UmdReplaceScreen::CreateViews() {
 			});
 		});
 	}
-
-	rightColumnItems->Add(new Choice(di->T("Cancel")))->OnClick.Handle<UIScreen>(this, &UIScreen::OnCancel);
-	rightColumnItems->Add(new Spacer());
-	rightColumnItems->Add(new Choice(mm->T("Game Settings")))->OnClick.Handle(this, &UmdReplaceScreen::OnGameSettings);
-
-	if (g_recentFiles.HasAny()) {
-		leftColumn->SetCurrentTab(0, true);
-	} else if (g_Config.iMaxRecent > 0) {
-		leftColumn->SetCurrentTab(1, true);
-	}
-
-	root_ = new LinearLayout(ORIENT_HORIZONTAL);
-	root_->Add(leftColumn);
-	root_->Add(rightColumn);
 }
 
 void UmdReplaceScreen::update() {
@@ -1026,10 +1038,6 @@ void UmdReplaceScreen::UseDisc(const Path &path) {
 	}
 }
 
-void UmdReplaceScreen::OnGameSettings(UI::EventParams &e) {
-	screenManager()->push(new GameSettingsScreen(Path()));
-}
-
 void GridSettingsPopupScreen::CreatePopupContents(UI::ViewGroup *parent) {
 	using namespace UI;
 
@@ -1037,41 +1045,52 @@ void GridSettingsPopupScreen::CreatePopupContents(UI::ViewGroup *parent) {
 	auto sy = GetI18NCategory(I18NCat::SYSTEM);
 	auto mm = GetI18NCategory(I18NCat::MAINMENU);
 
-	ScrollView *scroll = new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 1.0f));
-	LinearLayout *items = new LinearLayoutList(ORIENT_VERTICAL);
-	items->SetSpacing(0.0f);
+	ScrollView *scroll = parent->Add(new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 1.0f)));
+
+	PopupChoiceGroupList *groupList = scroll->Add(new PopupChoiceGroupList());
+
+	ChoiceGroup *group = groupList->Add(new ChoiceGroup());
 
 	// Same order as GameBrowserViewMode.
 	static const char *defaultTabs[] = { "Recent", "Games", "Homebrew & Demos" };
-	items->Add(new PopupMultiChoice(&g_Config.iDefaultTab, sy->T("Default tab"), defaultTabs, 0, ARRAY_SIZE(defaultTabs), I18NCat::MAINMENU, screenManager()));
+	group->Add(new PopupMultiChoice(&g_Config.iDefaultTab, sy->T("Default tab"), defaultTabs, 0, ARRAY_SIZE(defaultTabs), I18NCat::MAINMENU, screenManager()));
 
-	items->Add(new ItemHeader(sy->T("Icon size")));
-	items->Add(new Choice(sy->T("Increase size")))->OnClick.Handle(this, &GridSettingsPopupScreen::GridPlusClick);
-	items->Add(new Choice(sy->T("Decrease size")))->OnClick.Handle(this, &GridSettingsPopupScreen::GridMinusClick);
+	ChoiceGroup *iconSizeGroup = groupList->Add(new ChoiceGroup(sy->T("Icon size")));
+	iconSizeGroup->Add(new Choice(sy->T("Increase size")))->OnClick.Add([this](UI::EventParams &e) {
+		StepGameBrowserIconScale(viewMode_, true);
+		screenManager()->RecreateAllViews();
+	});
+	iconSizeGroup->Add(new Choice(sy->T("Decrease size")))->OnClick.Add([this](UI::EventParams &e) {
+		StepGameBrowserIconScale(viewMode_, false);
+		screenManager()->RecreateAllViews();
+	});
 
-	items->Add(new ItemHeader(sy->T("Display Extra Info")));
-	items->Add(new CheckBox(&g_Config.bShowIDOnGameIcon, sy->T("Show ID")));
-	items->Add(new CheckBox(&g_Config.bShowRegionOnGameIcon, sy->T("Show region flag")));
+	ChoiceGroup *extraInfoGroup = groupList->Add(new ChoiceGroup(sy->T("Display Extra Info")));
+	extraInfoGroup->Add(new CheckBox(&g_Config.bShowIDOnGameIcon, sy->T("Show ID")));
+	extraInfoGroup->Add(new CheckBox(&g_Config.bShowRegionOnGameIcon, sy->T("Show region flag")));
 
 	if (g_Config.iMaxRecent > 0) {
-		items->Add(new ItemHeader(sy->T("Clear Recent")));
-		items->Add(new Choice(sy->T("Clear Recent Games List")))->OnClick.Handle(this, &GridSettingsPopupScreen::OnRecentClearClick);
+		ChoiceGroup *recentGroup = groupList->Add(new ChoiceGroup(sy->T("Clear Recent")));
+		recentGroup->Add(new Choice(sy->T("Clear Recent Games List")))->OnClick.Add([this](UI::EventParams &e) {
+			auto di = GetI18NCategory(I18NCat::DIALOG);
+			auto sy = GetI18NCategory(I18NCat::SYSTEM);
+			// dialogFinished closes this popup once the prompt is gone.
+			screenManager()->push(new MessagePopupScreen(sy->T("Clear Recent"), sy->T("ClearRecentConfirm", "Clear the \"Recent\" list? Your games won't be deleted."), di->T("Clear"), di->T("Cancel"), [this](bool yes) {
+				if (yes) {
+					g_recentFiles.Clear();
+					recentCleared_ = true;
+				}
+			}));
+		});
 	}
-
-	scroll->Add(items);
-	parent->Add(scroll);
 }
 
-void GridSettingsPopupScreen::GridPlusClick(UI::EventParams &e) {
-	g_Config.fGameGridScale = std::min(g_Config.fGameGridScale*1.25f, MAX_GAME_GRID_SCALE);
-}
-
-void GridSettingsPopupScreen::GridMinusClick(UI::EventParams &e) {
-	g_Config.fGameGridScale = std::max(g_Config.fGameGridScale/1.25f, MIN_GAME_GRID_SCALE);
-}
-
-void GridSettingsPopupScreen::OnRecentClearClick(UI::EventParams &e) {
-	g_recentFiles.Clear();
+void GridSettingsPopupScreen::dialogFinished(const Screen *dialog, DialogResult result) {
+	if (!recentCleared_) {
+		return;
+	}
+	recentCleared_ = false;
+	UI::EventParams e{};
 	OnRecentChanged.Trigger(e);
 	TriggerFinish(DR_OK);
 }

@@ -427,6 +427,7 @@ public:
 	// Called when the layout is done.
 	void SetBounds(Bounds bounds) { bounds_ = bounds; }
 	virtual const LayoutParams *GetLayoutParams() const { return layoutParams_.get(); }
+	virtual LayoutParams *GetLayoutParams() { return layoutParams_.get(); }
 	virtual void ReplaceLayoutParams(LayoutParams *newLayoutParams) { layoutParams_.reset(newLayoutParams); }
 	const Bounds &GetBounds() const { return bounds_; }
 
@@ -473,6 +474,15 @@ public:
 		enabledPtr_ = disabled;
 		enabledMeansDisabled_ = true;
 	}
+	// The bool set by SetEnabledPtr or SetDisabledPtr (*meansDisabled says which), or null.
+	const bool *GetEnabledPtr(bool *meansDisabled) const {
+		*meansDisabled = enabledMeansDisabled_;
+		return enabledPtr_;
+	}
+	// Shown when the user tries to activate the view while it's disabled, instead of the
+	// message worked out from the enabled pointer (see SetDisabledActivationCallback).
+	void SetDisabledReason(std::string_view reason) { disabledReason_ = reason; }
+	const std::string &GetDisabledReason() const { return disabledReason_; }
 
 	virtual void SetVisibility(Visibility visibility) { visibility_ = visibility; }
 	Visibility GetVisibility() const { return visibility_; }
@@ -509,6 +519,9 @@ public:
 	}
 
 protected:
+	// How focus shows on views that can't be activated (disabled or inert ones), which keep their background.
+	void DrawFocusOutline(UIContext &dc, float radius) const;
+
 	// Inputs to layout
 	std::unique_ptr<LayoutParams> layoutParams_;
 
@@ -539,6 +552,7 @@ private:
 	bool enabled_ = true;
 	bool enabledMeansDisabled_ = false;
 	bool alwaysVisibleInSearch_ = false;
+	std::string disabledReason_;
 
 	DISALLOW_COPY_AND_ASSIGN(View);
 };
@@ -554,7 +568,6 @@ public:
 	bool CanBeFocused() const override { return false; }
 };
 
-
 // All these light up their background when touched, or have focus.
 class Clickable : public View {
 public:
@@ -567,6 +580,7 @@ public:
 
 	// Outlines it, to point it out without the keyboard focus (which would turn on keyboard navigation).
 	void SetHighlighted(bool highlighted) { highlighted_ = highlighted; }
+	bool IsHighlighted() const { return highlighted_; }
 
 	Event OnClick;
 
@@ -583,6 +597,8 @@ protected:
 	bool dragging_ = false;
 	bool down_ = false;
 	bool highlighted_ = false;
+	// A touch went down on this while disabled.
+	bool disabledTap_ = false;
 };
 
 // TODO: Very similar to Choice, should probably merge them.
@@ -627,34 +643,33 @@ private:
 	bool ignoreText_ = false;
 };
 
-class RadioButton : public Clickable {
+// Repeats a held slider key, slowly at first and then faster.
+class SliderKeyRepeat {
 public:
-	RadioButton(int *value, int thisButtonValue, std::string_view text, LayoutParams *layoutParams = 0)
-		: Clickable(layoutParams), value_(value), thisButtonValue_(thisButtonValue), text_(text) {}
-	void Draw(UIContext &dc) override;
-	void GetContentDimensions(const UIContext &dc, float &w, float &h) const override;
-	std::string DescribeText() const override;
+	void Start(InputKeyCode key);
+	void Stop() { key_ = NKCODE_UNKNOWN; }
+	bool IsHeld(InputKeyCode key) const { return key_ != NKCODE_UNKNOWN && key_ == key; }
+	InputKeyCode Key() const { return key_; }
+	// How many steps to take now. numSteps is how many steps the slider's whole range has.
+	int Update(int numSteps);
 
 private:
-	void ClickInternal() override;
-	int *value_;
-	int thisButtonValue_;
-	std::string text_;
-	const float paddingW_ = 8;
-	const float paddingH_ = 4;
-
-	const float radioRadius_ = 16.0f;
-	const float radioInnerRadius_ = 8.0f;
+	InputKeyCode key_ = NKCODE_UNKNOWN;
+	double startTime_ = 0.0;
+	double lastTime_ = 0.0;
+	double accum_ = 0.0;
 };
 
 class Slider : public Clickable {
 public:
 	Slider(int *value, int minValue, int maxValue, int step = 1, LayoutParams *layoutParams = nullptr)
-		: Clickable(layoutParams), value_(value), showPercent_(false), minValue_(minValue), maxValue_(maxValue), paddingLeft_(5), paddingRight_(70), repeat_(-1) {
+		: Clickable(layoutParams), value_(value), showPercent_(false), minValue_(minValue), maxValue_(maxValue), paddingLeft_(5), paddingRight_(70) {
 		step_ = step <= 0 ? 1 : step;
 	}
 	void Draw(UIContext &dc) override;
 	std::string DescribeText() const override;
+	// Left and right change the value.
+	bool CanMoveFocus(FocusMove dir) const override { return dir != FocusMove::LEFT && dir != FocusMove::RIGHT; }
 	bool Key(const KeyInput &input) override;
 	bool Touch(const TouchInput &input) override;
 	void Update() override;
@@ -681,18 +696,19 @@ private:
 	float paddingLeft_;
 	float paddingRight_;
 	int step_;
-	int repeat_ = 0;
 	const int *fixedChoices_ = nullptr;
 	size_t numFixedChoices_ = 0;
-	InputKeyCode repeatCode_ = NKCODE_UNKNOWN;
+	SliderKeyRepeat repeat_;
 };
 
 class SliderFloat : public Clickable {
 public:
 	SliderFloat(float *value, float minValue, float maxValue, LayoutParams *layoutParams = 0)
-		: Clickable(layoutParams), value_(value), minValue_(minValue), maxValue_(maxValue), paddingLeft_(5), paddingRight_(70), repeat_(-1) {}
+		: Clickable(layoutParams), value_(value), minValue_(minValue), maxValue_(maxValue), paddingLeft_(5), paddingRight_(70) {}
 	void Draw(UIContext &dc) override;
 	std::string DescribeText() const override;
+	// Left and right change the value.
+	bool CanMoveFocus(FocusMove dir) const override { return dir != FocusMove::LEFT && dir != FocusMove::RIGHT; }
 	bool Key(const KeyInput &input) override;
 	bool Touch(const TouchInput &input) override;
 	void Update() override;
@@ -711,8 +727,7 @@ private:
 	float maxValue_;
 	float paddingLeft_;
 	float paddingRight_;
-	int repeat_;
-	InputKeyCode repeatCode_ = NKCODE_UNKNOWN;
+	SliderKeyRepeat repeat_;
 };
 
 // Basic button that modifies a bitfield based on the pressed status. Supports multitouch.
@@ -750,9 +765,34 @@ class ClickableItem : public Clickable {
 public:
 	ClickableItem(LayoutParams *layoutParams);
 	void GetContentDimensions(const UIContext &dc, float &w, float &h) const override;
+	void Measure(const UIContext &dc, MeasureSpec horiz, MeasureSpec vert) override;
 
 	// Draws the item background.
 	void Draw(UIContext &dc) override;
+
+	// Small explanatory text under the item, part of it (highlighted and clicked along with it).
+	// Drawn by Choice and CheckBox and RadioButton.
+	void SetHintText(std::string_view text) {
+		hintText_ = text;
+	}
+	const std::string &GetHintText() const {
+		return hintText_;
+	}
+
+protected:
+	// The item's bounds without the hint below.
+	Bounds ContentBounds() const {
+		Bounds b = bounds_;
+		b.h -= hintHeight_;
+		return b;
+	}
+	void DrawHint(UIContext &dc, const Style &style) const;
+	// Where the hint starts, from the item's left edge. Items whose text doesn't start at the
+	// default padding override this, to line the hint up with it.
+	virtual float HintIndent() const;
+
+	std::string hintText_;
+	float hintHeight_ = 0.0f;
 };
 
 // Use to trigger something or open a submenu screen.
@@ -815,6 +855,10 @@ protected:
 	// hackery
 	virtual bool IsSticky() const { return false; }
 
+	// GetContentDimensionsBySpec, but with textPadding in place of textPadding_.
+	void MeasureWithTextPadding(const UIContext &dc, MeasureSpec horiz, const Padding &textPadding, float &w, float &h) const;
+	void GetTextPadding(const UIContext &dc, float *left, float *right) const;
+
 	std::string text_;
 	std::string smallText_;
 	ImageID image_;  // Centered if no text, on the left if text.
@@ -862,6 +906,7 @@ protected:
 
 class InfoItem : public Item {
 public:
+	// If you pass an empty string for rightText, it will be left blank.
 	InfoItem(std::string_view text, std::string_view rightText, LayoutParams *layoutParams = nullptr);
 	InfoItem(std::string_view text, int rightValue, LayoutParams *layoutParams = nullptr);
 
@@ -910,6 +955,12 @@ protected:
 
 	float CalculateValueScale(const UIContext &dc, std::string_view valueText, float availWidth) const;
 
+	// ValueText, masked if it's a password.
+	std::string DisplayedValueText(bool *shadow) const;
+	bool ShowsTitle() const {
+		return !text_.empty() && !hideTitle_;
+	}
+
 	bool passwordMasking_ = false;
 };
 
@@ -939,12 +990,9 @@ private:
 
 class PopupHeader : public Item {
 public:
-	PopupHeader(std::string_view text, LayoutParams *layoutParams = 0)
-		: Item(layoutParams), text_(text) {
-			layoutParams_->width = FILL_PARENT;
-			layoutParams_->height = 64;
-	}
+	PopupHeader(std::string_view text, LayoutParams *layoutParams = 0);
 	void Draw(UIContext &dc) override;
+	void GetContentDimensionsBySpec(const UIContext &dc, MeasureSpec horiz, MeasureSpec vert, float &w, float &h) const override;
 	std::string DescribeText() const override;
 
 private:
@@ -964,6 +1012,7 @@ public:
 
 	void Draw(UIContext &dc) override;
 	std::string DescribeText() const override;
+	void GetContentDimensionsBySpec(const UIContext &dc, MeasureSpec horiz, MeasureSpec vert, float &w, float &h) const override;
 	void GetContentDimensions(const UIContext &dc, float &w, float &h) const override;
 
 	//allow external agents to toggle the checkbox
@@ -980,6 +1029,30 @@ protected:
 	std::string text_;
 	std::string smallText_;
 	ImageID imageID_;
+};
+
+class RadioButton : public ClickableItem {
+public:
+	RadioButton(int *value, int thisButtonValue, std::string_view text, LayoutParams *layoutParams = nullptr)
+		: ClickableItem(layoutParams), value_(value), thisButtonValue_(thisButtonValue), text_(text) {}
+	void Draw(UIContext &dc) override;
+	void GetContentDimensionsBySpec(const UIContext &dc, MeasureSpec horiz, MeasureSpec vert, float &w, float &h) const override;
+	void GetContentDimensions(const UIContext &dc, float &w, float &h) const override;
+	std::string DescribeText() const override;
+
+protected:
+	float HintIndent() const override { return paddingW_ * 2.0f + radioRadius_ * 2.0f; }
+
+private:
+	void ClickInternal() override;
+	int *value_;
+	int thisButtonValue_;
+	std::string text_;
+	// Same as CheckBox.
+	const float paddingW_ = 12;
+
+	// Half the size of the I_RADIO_* images.
+	const float radioRadius_ = 16.0f;
 };
 
 class CollapsibleHeader : public CheckBox {
@@ -1138,6 +1211,8 @@ class ClickableTextView : public TextView {
 public:
 	ClickableTextView(std::string_view text, LayoutParams *layoutParams = 0)
 		: TextView(text, layoutParams) {}
+	ClickableTextView(std::string_view text, int alignFlags, LayoutParams *layoutParams = 0)
+		: TextView(text, alignFlags, layoutParams) {}
 	bool Touch(const TouchInput &input) override;
 	bool Key(const KeyInput &input) override;
 
@@ -1173,6 +1248,7 @@ public:
 	bool Touch(const TouchInput &touch) override;
 
 	bool Backspace();
+	bool BackspaceWord();
 	void MoveLeft();
 	void MoveRight();
 	void InsertAtCaret(const char *text);

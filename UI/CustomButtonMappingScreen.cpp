@@ -43,7 +43,7 @@ public:
 		using namespace CustomKeyData;
 
 		ScrollView *scroll = new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 1.0f));
-		LinearLayout *items = new LinearLayoutList(ORIENT_VERTICAL);
+		ChoiceGroup *items = new ChoiceGroup();
 
 		for (int i = 0; i < ARRAY_SIZE(customKeyShapes); ++i) {
 			Choice *c = items->Add(new Choice(ImageID(customKeyShapes[i].l), 0.6f, customKeyShapes[i].r*PI/180, customKeyShapes[i].f));
@@ -72,7 +72,7 @@ public:
 		using namespace CustomKeyData;
 
 		ScrollView *scroll = new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT, 1.0f));
-		LinearLayout *items = new LinearLayoutList(ORIENT_VERTICAL);
+		ChoiceGroup *items = new ChoiceGroup();
 
 		for (int i = 0; i < ARRAY_SIZE(customKeyImages); ++i) {
 			Choice *c = items->Add(new Choice(ImageID(customKeyImages[i].i), 1.0f, customKeyImages[i].r*PI/180));
@@ -104,8 +104,11 @@ public:
 		uint32_t colorBg = colorAlpha(g_Config.iTouchButtonStyle != 0 ? 0xFFFFFF : 0xc0b080, opacity);
 		uint32_t color = colorAlpha(0xFFFFFF, opacity);
 
-		dc.Draw()->DrawImageRotated(bgImg_, x_, y_, 1.0f, rotS_*PI/180, colorBg, flipS_);
-		dc.Draw()->DrawImageRotated(img_, x_, y_, 1.0f, rotI_*PI/180, color, false);
+		const float x = bounds_.x + x_;
+		const float y = bounds_.y + y_;
+
+		dc.Draw()->DrawImageRotated(bgImg_, x, y, 1.0f, rotS_*PI/180, colorBg, flipS_);
+		dc.Draw()->DrawImageRotated(img_, x, y, 1.0f, rotI_*PI/180, color, false);
 	}
 private:
 	int x_;

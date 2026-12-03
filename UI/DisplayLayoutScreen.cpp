@@ -24,6 +24,7 @@
 #include "Common/UI/Context.h"
 #include "Common/UI/View.h"
 #include "Common/UI/UIScreen.h"
+#include "Common/UI/PopupScreens.h"
 #include "Common/UI/TabHolder.h"
 #include "Common/UI/ScreenManager.h"
 #include "Common/Math/math_util.h"
@@ -258,7 +259,7 @@ void DisplayLayoutScreen::CreateViews() {
 	rightScrollView->SetRoundCorners();
 	root_->Add(rightScrollView);
 
-	Choice *back = rightColumn->Add(new ChoiceGroup())->Add(new Choice(di->T("Back"), ImageID("I_NAVIGATE_BACK")));
+	Choice *back = rightColumn->Add(new ChoiceGroup())->Add(new Choice(di->T("Back"), ImageID("I_CHEVRON_LEFT")));
 	back->OnClick.Handle<UIScreen>(this, &UIScreen::OnBack);
 
 	LinearLayout *bottomControls;
@@ -336,14 +337,16 @@ void DisplayLayoutScreen::CreateViews() {
 		});
 
 		Choice *center = rightColumn->Add(new ChoiceGroup())->Add(new Choice(di->T("Reset")));
-		center->OnClick.Add([this, &config, portrait](UI::EventParams &) {
-			// Hm, not really ideal to have to use strings here.
-			// The overlay is a choice of its own, not part of the size/position, so keep it.
-			const std::string overlay = config.sOverlay;
-			config.ResetToDefault(portrait ? "DisplayLayout.Portrait" : "DisplayLayout.Landscape");
-			config.sOverlay = overlay;
-			// Which checkboxes are shown depends on the rotation.
-			RecreateViews();
+		center->OnClick.Add([this, &config, portrait, di](UI::EventParams &) {
+			ConfirmAction(screenManager(), di->T("Reset"), [this, &config, portrait] {
+				// Hm, not really ideal to have to use strings here.
+				// The overlay is a choice of its own, not part of the size/position, so keep it.
+				const std::string overlay = config.sOverlay;
+				config.ResetToDefault(portrait ? "DisplayLayout.Portrait" : "DisplayLayout.Landscape");
+				config.sOverlay = overlay;
+				// Which checkboxes are shown depends on the rotation.
+				RecreateViews();
+			});
 		});
 
 		mode_ = new ChoiceStrip(ORIENT_HORIZONTAL, new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT));
@@ -353,7 +356,7 @@ void DisplayLayoutScreen::CreateViews() {
 		mode_->SetSelection(0, false);
 		// The game goes to another output, like a TV, which doesn't use this layout.
 		mode_->SetEnabled(screenManager()->FindOutput(OutputRole::Game) == nullptr);
-		mode_->ApplyRoundCorners();
+		mode_->SetRoundCorners();
 		bottomControls->Add(mode_);
 	}
 
@@ -428,7 +431,7 @@ void DisplayLayoutScreen::CreateViews() {
 		return g_Config.bStereoRendering && multiViewSupported;
 	};
 
-	leftColumn->ApplyRoundCorners();
+	leftColumn->SetRoundCorners();
 
 	leftColumn->Add(new ItemHeader(gr->T("Postprocessing shaders")));
 

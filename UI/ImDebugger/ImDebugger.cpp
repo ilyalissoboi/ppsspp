@@ -26,6 +26,7 @@
 #include "Core/Debugger/DebugInterface.h"
 #include "Core/Debugger/DisassemblyManager.h"
 #include "Core/Debugger/Breakpoints.h"
+#include "Common/Profiler/Profiler.h"
 #include "Core/MIPS/MIPSDebugInterface.h"
 #include "Core/MIPS/MIPSTables.h"
 #include "Core/MIPS/MIPSVFPUUtils.h"
@@ -66,6 +67,7 @@
 
 // Callstack window
 #include "Core/MIPS/MIPSStackWalk.h"
+#include "Core/Util/PSARUnpack.h"
 
 // GPU things
 #include "GPU/GPUCommon.h"
@@ -73,6 +75,7 @@
 
 #include "UI/ImDebugger/ImDebugger.h"
 #include "UI/ImDebugger/ImGe.h"
+#include "UI/ImDebugger/ImProfiler.h"
 #include "UI/AudioCommon.h"
 #include "UI/GameInfoCache.h"
 #include "UI/PauseScreen.h"
@@ -964,7 +967,7 @@ static void DrawAdhoc(ImConfig &cfg) {
 	}
 
 	const char *discoverStatusStr = "N/A";
-	switch (netAdhocDiscoverStatus) {
+	switch (NetAdhocDiscover_GetStatus()) {
 	case 0: discoverStatusStr = "NONE"; break;
 	case 1: discoverStatusStr = "IN_PROGRESS"; break;
 	case 2: discoverStatusStr = "COMPLETED"; break;
@@ -1717,7 +1720,7 @@ void DrawAudioOut(ImConfig &cfg, ImControl &control) {
 		ImGui::Text("Queued (smooth): %0.3f", stats.smoothedQueuedGranules);
 		ImGui::Text("Target: %d", stats.targetQueueSize);
 		ImGui::Text("Max: %d", stats.maxQueuedGranules);
-		ImGui::Text("Computed queue latency: %d ms", (int)(stats.smoothedQueuedGranules * (GranularMixer::GRANULE_SIZE * 1000.0 / 44100.0)));
+		ImGui::Text("Computed queue latency: %d ms", (int)(stats.smoothedQueuedGranules * (GranularMixer::GRANULE_SIZE / 2 * 1000.0 / 44100.0)));
 		ImGui::Text("Fade volume: %0.2f", stats.fadeVolume);
 		ImGui::Text("Looping: %s", BoolStr(stats.looping));
 		ImGui::Text("Under/Over: %d / %d", stats.underruns, stats.overruns);
@@ -1949,7 +1952,7 @@ static const char *VoiceTypeToString(VoiceType type) {
 	}
 }
 
-void DrawSasAudio(ImConfig &cfg) {
+static void DrawSasAudio(ImConfig &cfg, ImControl &control) {
 	if (!ImGui::Begin("sasAudio", &cfg.sasAudioOpen)) {
 		ImGui::End();
 		return;
@@ -2012,8 +2015,8 @@ void DrawSasAudio(ImConfig &cfg) {
 			ImGui::TableNextColumn();
 			switch (voice.type) {
 			case VOICETYPE_OFF: ImGui::TextUnformatted("(off)"); break;
-			case VOICETYPE_VAG: ImGui::Text("%08x", voice.vagAddr); break;
-			case VOICETYPE_PCM: ImGui::Text("%08x", voice.pcmAddr); break;
+			case VOICETYPE_VAG: ImClickableValue("vagaddr", voice.vagAddr, control, ImCmd::SHOW_IN_MEMORY_VIEWER); break;
+			case VOICETYPE_PCM: ImClickableValue("pcmaddr", voice.pcmAddr, control, ImCmd::SHOW_IN_MEMORY_VIEWER); break;
 			case VOICETYPE_ATRAC3: ImGui::Text("atrac: %d", voice.atrac3.AtracID()); break;
 			default:
 				ImGui::TextUnformatted("N/A");
@@ -2022,8 +2025,8 @@ void DrawSasAudio(ImConfig &cfg) {
 			ImGui::TableNextColumn();
 			switch (voice.type) {
 			case VOICETYPE_OFF: ImGui::TextUnformatted("(off)"); break;
-			case VOICETYPE_VAG: ImGui::Text("%08x", voice.vagSize); break;
-			case VOICETYPE_PCM: ImGui::Text("%08x", voice.pcmSize); break;
+			case VOICETYPE_VAG: ImGui::Text("%x", voice.vagSize); break;
+			case VOICETYPE_PCM: ImGui::Text("%x", voice.pcmSize); break;
 			case VOICETYPE_ATRAC3: ImGui::Text("atrac: n/a"); break;
 			default:
 				ImGui::TextUnformatted("N/A");
@@ -2773,8 +2776,8 @@ void ImDebugger::Frame(MIPSDebugInterface *mipsDebug, GPUCommon *gpuDebug, Draw:
 					System_PostUIMessage(UIMessage::REQUEST_GAME_BOOT, path.ToString());
 				});
 			}
-			if (ImGui::MenuItem("Load XMB (VSH)")) {
-				System_PostUIMessage(UIMessage::REQUEST_GAME_BOOT, (g_Config.nandRootDirectory / "flash0/vsh/module/vshmain.prx").ToString());
+			if (ImGui::MenuItem("Launch XMB")) {
+				System_PostUIMessage(UIMessage::REQUEST_GAME_BOOT, InstalledFirmwareFile("vsh/module/vshmain.prx").ToString());
 			}
 			if (ImGui::MenuItem("Open directory...")) {
 				System_BrowseForFolder(reqToken_, "Load", Path(), [](std::string_view value, int) {
@@ -2943,7 +2946,7 @@ void ImDebugger::Frame(MIPSDebugInterface *mipsDebug, GPUCommon *gpuDebug, Draw:
 				});
 			}
 			if (ImGui::MenuItem("Load No$ .sym...")) {
-				System_BrowseForFile(reqToken_, "Load No$ symbol map", BrowseFileType::SYMBOL_MAP, [](std::string_view responseString, int) {
+				System_BrowseForFile(reqToken_, "Load No$ symbol map", BrowseFileType::SYMBOL_MAP_NOCASH, [](std::string_view responseString, int) {
 					Path path(responseString);
 					if (!g_symbolMap->LoadNocashSym(path)) {
 						ERROR_LOG(Log::Common, "Failed to load No$ symbol map");
@@ -2951,7 +2954,7 @@ void ImDebugger::Frame(MIPSDebugInterface *mipsDebug, GPUCommon *gpuDebug, Draw:
 				});
 			}
 			if (ImGui::MenuItem("Save No$ .sym...")) {
-				System_BrowseForFileSave(reqToken_, "Save No$ symbol map", "symbols.sym", BrowseFileType::SYMBOL_MAP, [](std::string_view responseString, int) {
+				System_BrowseForFileSave(reqToken_, "Save No$ symbol map", "symbols.sym", BrowseFileType::SYMBOL_MAP_NOCASH, [](std::string_view responseString, int) {
 					Path path(responseString);
 					if (!g_symbolMap->SaveNocashSym(path)) {
 						ERROR_LOG(Log::Common, "Failed to save No$ symbol map");
@@ -3031,6 +3034,10 @@ void ImDebugger::Frame(MIPSDebugInterface *mipsDebug, GPUCommon *gpuDebug, Draw:
 	auto menuMisc = [&]() {
 		if (beginMenu("Misc")) {
 			ImGui::MenuItem("PPSSPP Internals", nullptr, &cfg_.internalsOpen);
+#ifdef USE_PROFILER
+			ImGui::MenuItem("CPU profiler", nullptr, &cfg_.cpuProfilerOpen);
+			ImGui::MenuItem("Frame profile", nullptr, &cfg_.frameProfileOpen);
+#endif
 			ImGui::MenuItem("Dear ImGui Demo", nullptr, &cfg_.demoOpen);
 			ImGui::MenuItem("Dear ImGui Style editor", nullptr, &cfg_.styleEditorOpen);
 			ImGui::Separator();
@@ -3165,7 +3172,7 @@ void ImDebugger::Frame(MIPSDebugInterface *mipsDebug, GPUCommon *gpuDebug, Draw:
 		}
 
 		if (cfg_.sasAudioOpen) {
-			DrawSasAudio(cfg_);
+			DrawSasAudio(cfg_, control);
 		}
 
 		if (cfg_.kernelObjectsOpen) {
@@ -3299,6 +3306,14 @@ void ImDebugger::Frame(MIPSDebugInterface *mipsDebug, GPUCommon *gpuDebug, Draw:
 
 	if (cfg_.internalsOpen) {
 		DrawInternals(cfg_);
+	}
+
+	if (cfg_.cpuProfilerOpen) {
+		DrawCpuProfiler(cfg_);
+	}
+
+	if (cfg_.frameProfileOpen) {
+		DrawFrameProfile(cfg_);
 	}
 
 	if (externalCommand_.cmd != ImCmd::NONE) {
@@ -3631,6 +3646,8 @@ void ImConfig::SyncConfig(IniFile *ini, bool save) {
 	sync.Sync("paramSFOOpen", &paramSFOOpen, false);
 	sync.Sync("atracToolOpen", &atracToolOpen, false);
 	sync.Sync("jitViewerOpen", &jitViewerOpen, false);
+	sync.Sync("cpuProfilerOpen", &cpuProfilerOpen, false);
+	sync.Sync("frameProfileOpen", &frameProfileOpen, false);
 	for (int i = 0; i < 4; i++) {
 		char name[64];
 		snprintf(name, sizeof(name), "memory%dOpen", i + 1);
@@ -3640,7 +3657,11 @@ void ImConfig::SyncConfig(IniFile *ini, bool save) {
 	sync.SetSection(ini->GetOrCreateSection("Settings"));
 	sync.Sync("displayLatched", &displayLatched, false);
 	sync.Sync("realtimePixelPreview", &realtimePixelPreview, false);
+#if defined(MOBILE_DEVICE)
 	sync.Sync("quickScrollEnabled", &quickScrollEnabled, true);
+#else
+	sync.Sync("quickScrollEnabled", &quickScrollEnabled, false);
+#endif
 	sync.Sync("quickScrollCollapsed", &quickScrollCollapsed, false);
 	sync.Sync("forceKeyboard", &forceKeyboard, false);
 	sync.Sync("showKeyboardToggle", &showKeyboardToggle, true);

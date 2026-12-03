@@ -22,7 +22,7 @@
 
 #if PPSSPP_PLATFORM(WINDOWS)
 #include "Common/CommonWindows.h"
-#else
+#elif !PPSSPP_PLATFORM(SWITCH)
 #include <dlfcn.h>
 #endif
 
@@ -43,6 +43,9 @@ static const void *GLGetProcAddress(const char *name) {
 		p = opengl32 ? (void *)GetProcAddress(opengl32, name) : nullptr;
 	}
 	return p;
+#elif PPSSPP_PLATFORM(SWITCH)
+	// Switch has no dlfcn.h (and doesn't ship librashader).
+	return nullptr;
 #else
 #if defined(__ANDROID__) || defined(USING_EGL)
 	// Looked up rather than called directly, so building doesn't need the EGL headers (cross builds
@@ -704,6 +707,15 @@ OpenGLContext::OpenGLContext(bool canChangeSwapInterval) : renderManager_(frameT
 		if (gl_extensions.modelNumber < 600 && System_GetPropertyInt(SYSPROP_SYSTEMVERSION) >= 26)
 			bugs_.Infest(Bugs::ADRENO_RESOURCE_DEADLOCK);
 #endif
+		// Depth copied by drawing it from a depth texture comes out slightly off, even with highp everywhere, so a
+		// later EQUAL test against it fails. Colin McRae Rally lost the shading it multiplies onto its ground. Seen
+		// on Adreno 630 and 506. A depth blit is exact.
+		bugs_.Infest(Bugs::RASTER_DEPTH_COPY_INEXACT);
+	}
+
+	if (caps_.vendor == GPUVendor::VENDOR_ARM) {
+		// The same on Mali-G57: Silent Hill: Origins lost its flashlight shadows.
+		bugs_.Infest(Bugs::RASTER_DEPTH_COPY_INEXACT);
 	}
 
 #if PPSSPP_PLATFORM(IOS)
@@ -784,7 +796,10 @@ OpenGLContext::OpenGLContext(bool canChangeSwapInterval) : renderManager_(frameT
 	}
 
 	// NOTE: We only support framebuffer fetch on ES3 due to past issues..
-	if (gl_extensions.IsGLES && gl_extensions.GLES3) {
+	// Adreno 5xx (seen on a 506, driver V@145) can fetch black instead of what an earlier draw in the same pass
+	// wrote there, so it gets framebuffer copies instead.
+	bool brokenFramebufferFetch = caps_.vendor == GPUVendor::VENDOR_QUALCOMM && gl_extensions.modelNumber < 600;
+	if (gl_extensions.IsGLES && gl_extensions.GLES3 && !brokenFramebufferFetch) {
 		caps_.framebufferFetchSupported = (gl_extensions.EXT_shader_framebuffer_fetch || gl_extensions.ARM_shader_framebuffer_fetch);
 
 		if (gl_extensions.EXT_shader_framebuffer_fetch) {

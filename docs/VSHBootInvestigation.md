@@ -92,7 +92,12 @@ Two separate things:
   back to the XMB, as on a PSP. The Saved Data Utility lists saves: it needed the raw stick device
   `msstor0p1:/` (pspautotests `io/msstor/msstor`) and `sceSdGetLastIndex` without a key.
 - **Photo**: folders under `PICTURE/` list with thumbnails, and JPEG and PNG open full screen (R
-  for the next one).
+  for the next one). **Camera** (top of the column, `camera_plugin.prx` on `sceUsbCam`) takes
+  photos and records movies (R) into `ms0:/DCIM/101MSDCF` (`DSCnnnnn.JPG`, and Motion JPEG
+  `MOVnnnnn.AVI` with PCM sound and a `.THM` thumbnail), with Review (L) and Movie mode (SELECT). It
+  refuses the stick ("The Memory Stick cannot be read") unless `msstor0:` ioctl 0x02125803 returns
+  the stick's 0x60-byte system information, whose bytes 0xC-0x1B it keeps as the stick's identity.
+  Under headless the picture is PPSSPP's red placeholder, since there's no webcam.
 - **Music**: MP3 plays. SensMe stops at 8002013A.
 - **Video**: the memory stick list is read from `ms0:/VIDEO` and `ms0:/MP_ROOT`, not `PSP/VIDEO`.
   H.264/AAC MP4 and Motion JPEG AVI (PCM or u-law audio) play. The player boots the ME in mode 3
@@ -101,8 +106,11 @@ Two separate things:
   that hands each buffer to the ME (`sceVaudio_E8E78DC8`, then `sceVaudio_504E4745` many times a
   second). Its Motion JPEG thumbnails replace the frame's Huffman tables with the standard ones, so
   a file encoded with optimised tables (ffmpeg's default) gets a garbled thumbnail.
-- **Settings**: the menus open. System Information shows "-" for the MAC address: wlan.prx reads it
-  from IdStorage key 0x44, and IdStorage is left failing on purpose (see below).
+- **Settings**: the menus open. System Information shows the configured MAC address. It reads
+  IdStorage key 0x44 itself (6 bytes at offset 0, through vshbridge.prx's `sceVshBridge_4db43867`),
+  as does wlan.prx's `sceWlanGetEtherAddr`. The real idstorage.prx is left failing on purpose (see
+  below), so `sceIdStorageLookup` is HLE: it answers key 0x44 from the config and fails every other
+  key with the 0x80000108 the real driver returns uninitialized.
 - **Network**: the browser and the online manuals reach their Network Connection screen once
   `sceNetApctl_lib` is there, then stop at 8002013A on `sceHttp` functions only the NetFront browser
   uses (06488A1C, 2C3C82CF, 3A67F306, 739C2D79, 77EE5319, 8046E250, A461A167, B0257723).

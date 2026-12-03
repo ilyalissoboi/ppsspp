@@ -164,6 +164,9 @@ const std::string g_iconCachePrefix = "badge:";
 
 Path g_gamePath;
 std::string s_game_hash;
+static std::string s_lastRichPresence;
+static double s_lastRichPresenceCheck = 0.0;
+constexpr double RICH_PRESENCE_CHECK_INTERVAL = 1.0;  // seconds
 
 std::set<uint32_t> g_activeChallenges;
 bool g_isIdentifying = false;
@@ -312,7 +315,7 @@ static void DeferSubmission(const DeferredSubmission &sub) {
 // Hands the rc_client a successful response for a request that went in the queue instead.
 static void RespondDeferred(const DeferredSubmission &sub, rc_client_t *client, rc_client_server_callback_t callback, void *callback_data) {
 	const rc_client_user_t *user = rc_client_get_user_info(client);
-	std::string body = SynthesizeDeferredResponse(sub, user ? user->score : 0, user ? user->score_softcore : 0);
+	std::string body = SynthesizeDeferredResponse(sub, user ? user->score : 0, user ? user->score_casual : 0);
 	rc_api_server_response_t response{};
 	response.body = body.c_str();
 	response.body_length = body.size();
@@ -474,7 +477,7 @@ bool UnofficialEnabled() {
 	if (!g_rcClient) {
 		return false;
 	}
-	return rc_client_get_unofficial_enabled(g_rcClient);
+	return rc_client_get_unpromoted_enabled(g_rcClient);
 }
 
 bool HardcoreModeActive() {
@@ -1024,7 +1027,7 @@ void Initialize() {
 	// Set initial settings properly. Hardcore mode is checked by RAIntegration.
 	rc_client_set_hardcore_enabled(g_rcClient, g_Config.bAchievementsHardcoreMode ? 1 : 0);
 	rc_client_set_encore_mode_enabled(g_rcClient, g_Config.bAchievementsEncoreMode ? 1 : 0);
-	rc_client_set_unofficial_enabled(g_rcClient, g_Config.bAchievementsUnofficial ? 1 : 0);
+	rc_client_set_unpromoted_enabled(g_rcClient, g_Config.bAchievementsUnofficial ? 1 : 0);
 
 #ifdef RC_CLIENT_SUPPORTS_RAINTEGRATION
 	if (!g_Config.bAchievementsEnableRAIntegration) {
@@ -1185,6 +1188,8 @@ void UpdateSettings() {
 
 bool Shutdown(bool waitForRequests) {
 	g_activeChallenges.clear();
+	s_lastRichPresence.clear();
+	s_lastRichPresenceCheck = 0.0;
 	if (g_rcClient) {
 		for (auto iter = g_trackedClients.begin(); iter != g_trackedClients.end(); ++iter) {
 			if (iter->second.client != g_rcClient) {
@@ -1221,6 +1226,23 @@ void FrameUpdate() {
 	if (!g_rcClient)
 		return;
 	rc_client_do_frame(g_rcClient);
+
+	// Evaluating the Rich Presence script reads emulated memory, and many scripts change every frame
+	// (timers, counters), so only check it now and then.
+	double now = time_now_d();
+	if (s_lastRichPresenceCheck != 0.0 && now < s_lastRichPresenceCheck + RICH_PRESENCE_CHECK_INTERVAL) {
+		return;
+	}
+	s_lastRichPresenceCheck = now;
+	char buf[512];
+	size_t sz = GetRichPresenceMessage(buf, sizeof(buf));
+	std::string currentRP = (sz != (size_t)-1) ? std::string(buf, sz) : std::string();
+	if (currentRP != s_lastRichPresence) {
+		s_lastRichPresence = currentRP;
+		if (!currentRP.empty()) {
+			NOTICE_LOG(Log::Achievements, "Rich Presence: %s", currentRP.c_str());
+		}
+	}
 }
 
 void Idle() {
@@ -1278,7 +1300,7 @@ void DoState(PointerWrap &p) {
 
 	if (!IsActive()) {
 		Do(p, data_size);
-		if (p.mode == PointerWrap::MODE_READ) {
+		if (p.mode == PointerWrap::MODE_READ && data_size != 0) {
 			WARN_LOG(Log::Achievements, "Save state contained achievement data, but achievements are not active. Ignore.");
 		}
 		p.SkipBytes(data_size);
@@ -1378,12 +1400,12 @@ std::string GetGameAchievementSummary(uint32_t subsetId) {
 	}
 
 	std::string summaryString;
-	if (summary.num_core_achievements + summary.num_unofficial_achievements == 0) {
+	if (summary.num_promoted_achievements + summary.num_unpromoted_achievements == 0) {
 		summaryString = ac->T("This game has no achievements");
 	} else {
 		summaryString = ApplySafeSubstitutions(ac->T("Earned", "You have unlocked %1 of %2 achievements, earning %3 of %4 points"),
-			summary.num_unlocked_achievements, summary.num_core_achievements + summary.num_unofficial_achievements,
-			summary.points_unlocked, summary.points_core);
+			summary.num_unlocked_achievements, summary.num_promoted_achievements + summary.num_unpromoted_achievements,
+			summary.points_unlocked, summary.points_available);
 		if (HardcoreModeActive()) {
 			summaryString.append("\n");
 			summaryString.append(ac->T("Hardcore Mode"));
@@ -1488,7 +1510,7 @@ void SetGame(const Path &path, IdentifiedFileType fileType, FileLoader *fileLoad
 	}
 
 	if (!g_rcClient || !IsLoggedIn()) {
-		if (g_Config.bAchievementsEnable && HasToken()) {
+		if (g_Config.bAchievementsEnable && !g_Config.sAchievementsUserName.empty() && HasToken()) {
 			ShowNotLoggedInMessage();
 		}
 		// Nothing to do.
@@ -1530,7 +1552,7 @@ void SetGame(const Path &path, IdentifiedFileType fileType, FileLoader *fileLoad
 	// Apply pre-load settings.
 	rc_client_set_hardcore_enabled(g_rcClient, g_Config.bAchievementsHardcoreMode ? 1 : 0);
 	rc_client_set_encore_mode_enabled(g_rcClient, g_Config.bAchievementsEncoreMode ? 1 : 0);
-	rc_client_set_unofficial_enabled(g_rcClient, g_Config.bAchievementsUnofficial ? 1 : 0);
+	rc_client_set_unpromoted_enabled(g_rcClient, g_Config.bAchievementsUnofficial ? 1 : 0);
 
 	rc_client_begin_load_game(g_rcClient, s_game_hash.c_str(), &identify_and_load_callback, nullptr);
 }
@@ -1540,6 +1562,8 @@ void UnloadGame() {
 		rc_client_unload_game(g_rcClient);
 		g_gamePath.clear();
 		s_game_hash.clear();
+		s_lastRichPresence.clear();
+		s_lastRichPresenceCheck = 0.0;
 	}
 	// Unloading aborts a pending load, and rc_client doesn't call back for an aborted load.
 	g_isIdentifying = false;

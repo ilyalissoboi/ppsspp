@@ -57,13 +57,11 @@ TopBar::TopBar(const UIContext &ctx, TopBarFlags flags, std::string_view title, 
 
 	if (!(flags & TopBarFlags::NoBackButton)) {
 		auto dlg = GetI18NCategory(I18NCat::DIALOG);
-		backButton_ = Add(new Choice(ImageID("I_NAVIGATE_BACK"), new LinearLayoutParams(ITEM_HEIGHT, ITEM_HEIGHT)));
+		backButton_ = Add(new Choice(ImageID("I_CHEVRON_LEFT"), new LinearLayoutParams(ITEM_HEIGHT, ITEM_HEIGHT)));
 		backButton_->OnClick.Add([](UI::EventParams &e) {
 			e.bubbleResult = DR_BACK;
 		});
 		backButton_->SetRoundCorners();
-	} else {
-		Add(new Spacer(4.0f));
 	}
 
 	if (!title.empty()) {
@@ -224,8 +222,8 @@ void GameImageView::Draw(UIContext &dc) {
 
 	Draw::Texture *texture = tex->texture;
 
-	float textureWidth_ = texture->Width() * scale_;
-	float textureHeight_ = texture->Height() * scale_;
+	float textureWidth_ = texture->Width();
+	float textureHeight_ = texture->Height();
 
 	// Fade icon with the backgrounds.
 	double loadTime = info->icon.timeLoaded;
@@ -250,7 +248,7 @@ void GameImageView::Draw(UIContext &dc) {
 	dc.RebindTexture();
 }
 
-void AddRotationPicker(ScreenManager *screenManager, UI::ViewGroup *parent, bool text) {
+UI::View *AddRotationPicker(ScreenManager *screenManager, UI::ViewGroup *parent, bool text) {
 	using namespace UI;
 	static const char *screenRotation[] = { "Auto", "Landscape", "Portrait", "Landscape Reversed", "N/A", "Landscape Auto"};
 	static const std::map<int, ImageID> screenRotationIcons{
@@ -277,6 +275,7 @@ void AddRotationPicker(ScreenManager *screenManager, UI::ViewGroup *parent, bool
 		INFO_LOG(Log::System, "New display rotation: %d", g_Config.iScreenRotation);
 		System_Notify(SystemNotification::ROTATE_UPDATED);
 	});
+	return rot;
 }
 
 void GameInfoBGView::Draw(UIContext &dc) {
@@ -337,7 +336,7 @@ void SearchBar::Draw(UIContext &dc) {
 		dc.Draw()->DrawImage(searchIcon, bounds_.x + leftMargin, bounds_.centerY(), 1.0f, 0xFFFFFFFF, ALIGN_VCENTER);
 		leftMargin += image->w + 10;
 	}
-	dc.DrawText(searchFilter_, bounds_.x + leftMargin, bounds_.centerY(), 0xFFFFFFFF, ALIGN_VCENTER);
+	dc.DrawText(dc.GetTheme().uiFont, searchFilter_, bounds_.x + leftMargin, bounds_.centerY(), 0xFFFFFFFF, ALIGN_VCENTER);
 }
 
 SearchBar::SearchBar(UI::LayoutParams *params) : UI::InertView(params) {
@@ -536,6 +535,7 @@ bool ViewSearch::Key(UI::ViewGroup *viewGroup, const KeyInput &input) {
 }
 
 PMFVideoTexture::PMFVideoTexture(std::string data) : data_(std::move(data)) {
+	hasAudio_ = pmf_has_audio((const uint8_t *)data_.data(), data_.size());
 	player_ = pmf_create();
 	if (pmf_init(player_, (const uint8_t *)data_.data(), data_.size(), &width_, &height_) != 0) {
 		ERROR_LOG(Log::G3D, "Couldn't load pmf");
@@ -550,6 +550,10 @@ PMFVideoTexture::~PMFVideoTexture() {
 		pmf_destroy(player_);
 		player_ = nullptr;
 	}
+}
+
+bool PMFVideoTexture::ReachedEnd() const {
+	return pmf_reached_end(player_);
 }
 
 void PMFVideoTexture::DeviceLost() {
@@ -584,4 +588,15 @@ Draw::Texture *PMFVideoTexture::Update(Draw::DrawContext *draw, double timeSecon
 		curFrame_ = draw->CreateTexture(desc);
 	}
 	return curFrame_;
+}
+
+void PMFVideoTexture::DrawFrame(UIContext &dc, const Bounds &bounds) {
+	if (!curFrame_) {
+		return;
+	}
+	dc.Flush();
+	dc.GetDrawContext()->BindTexture(0, curFrame_);
+	dc.Draw()->DrawTexRect(bounds, 0.0f, 0.0f, 1.0f, 1.0f, 0xFFFFFFFF);
+	dc.Flush();
+	dc.RebindTexture();
 }

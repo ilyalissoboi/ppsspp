@@ -65,6 +65,7 @@
 #include "Common/GPU/OpenGL/GLFeatures.h"
 #include "Common/GPU/thin3d.h"
 #include "Common/GPU/Vulkan/FixedSPIRVCache.h"
+#include "Common/GPU/Vulkan/VulkanDriverVars.h"
 #include "Common/UI/UI.h"
 #include "Common/UI/Screen.h"
 #include "Common/UI/ScreenManager.h"
@@ -100,6 +101,7 @@
 #include "Common/GPU/ShaderTranslation.h"
 #include "Common/VR/PPSSPPVR.h"
 #include "Common/Thread/ThreadManager.h"
+#include "Common/Thread/Promise.h"
 #include "Common/Audio/AudioBackend.h"
 #include "Common/UI/PopupScreens.h"
 #include "Core/CmdLine.h"
@@ -128,6 +130,7 @@
 #include "Core/Util/AudioFormat.h"
 #include "Core/Util/RecentFiles.h"
 #include "Core/Util/PathUtil.h"
+#include "Core/Util/PSARUnpack.h"
 #include "Core/WebServer.h"
 #include "Core/TiltEventProcessor.h"
 #include "Core/Slang/SlangPackageImporter.h"
@@ -139,17 +142,23 @@
 #include "UI/Background.h"
 #include "UI/BackgroundAudio.h"
 #include "UI/ControlMappingScreen.h"
+#include "UI/VisualMappingScreen.h"
 #include "UI/GamePacker.h"
 #include "UI/DevScreens.h"
 #include "UI/DiscordIntegration.h"
 #include "UI/EmuScreen.h"
 #include "UI/FirmwareScreen.h"
+#include "UI/DriverManagerScreen.h"
 #include "UI/GameInfoCache.h"
 #include "UI/GameSettingsScreen.h"
 #include "UI/GPUDriverTestScreen.h"
+#include "UI/InstallPkgScreen.h"
+#include "UI/InstallZipScreen.h"
 #include "UI/MiscScreens.h"
 #include "UI/MemStickScreen.h"
+#include "UI/StorageTestScreen.h"
 #include "UI/OnScreenDisplay.h"
+#include "UI/SettingsPage.h"
 #include "UI/RemoteISOScreen.h"
 #include "UI/Theme.h"
 #include "UI/PauseScreen.h"
@@ -289,12 +298,36 @@ class GlobalListener : public ControlListener {
 				g_Config.bShowImDebugger = !g_Config.bShowImDebugger;
 			}
 			break;
+		case VIRTKEY_TOGGLE_FULLSCREEN:
+			if (down) {
+				// TODO: Limit to platforms that can support fullscreen.
+				g_Config.bFullScreen = !g_Config.bFullScreen;
+				System_ApplyFullscreenState();
+			}
+			break;
 		default:
 			break;
 		}
 	}
 };
 GlobalListener g_globalListener;
+
+// Whether the key is part of a mapping of the fullscreen toggle, which works in the menus too.
+static bool IsFullscreenToggleKey(const KeyInput &key) {
+	std::vector<KeyMap::MultiInputMapping> mappings;
+	if (!KeyMap::InputMappingsFromPspButton(VIRTKEY_TOGGLE_FULLSCREEN, &mappings, false)) {
+		return false;
+	}
+	const InputMapping input(key.deviceId, key.keyCode);
+	for (const KeyMap::MultiInputMapping &mapping : mappings) {
+		for (const InputMapping &part : mapping.mappings) {
+			if (part == input) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
 
 static void AssertCancelCallback(const char *message, void *userdata) {
 	NOTICE_LOG(Log::CPU, "Broke after assert: %s", message);
@@ -375,7 +408,7 @@ void runImDebugger(Draw::DrawContext *draw) {
 
 			// Read the TTF font
 			size_t propSize = 0;
-			const uint8_t *propFontData = g_VFS.ReadFile("Roboto-Regular.ttf", &propSize);
+			const uint8_t *propFontData = g_VFS.ReadFile("Roboto_Condensed-Regular.ttf", &propSize);
 			size_t fixedSize = 0;
 			const uint8_t *fixedFontData = g_VFS.ReadFile("Inconsolata-Regular.ttf", &fixedSize);
 			// This call works even if fontData is nullptr, in which case the font just won't get loaded.
@@ -445,6 +478,8 @@ void runImDebugger(Draw::DrawContext *draw) {
 		SetOverrideScreenFrame(nullptr);
 		if (imDebugger_) {
 			imDebugger_->OnHidden();
+			// Key events don't reach imgui while it's hidden, so it would miss the release of a key held when it closed.
+			ImGui::GetIO().ClearInputKeys();
 		}
 	}
 
@@ -473,8 +508,17 @@ AudioBackend *g_audioBackend = nullptr;
 
 std::thread *graphicsLoadThread;
 
+// Read on an IO thread, since it's on the memory stick (often a content URI) and nothing needs it at startup.
+static Promise<bool> *g_iconCacheLoad;
+
 // globals
 Path boot_filename;
+
+// Archives that LaunchFile() in MainScreen.cpp opens an install screen for, rather than booting.
+static bool IsInstallableArchive(const Path &path) {
+	const std::string extension = path.GetFileExtension();
+	return extension == ".zip" || extension == ".7z" || extension == ".pkg";
+}
 Path boot_mountIso;
 
 // This is called before NativeInit so we do a little bit of initialization here.
@@ -503,12 +547,17 @@ static void CheckFailedGPUBackends() {
 	return;
 #endif
 
+	// Only a custom driver is given up on, never the backend.
+	bool customDriverOnly = false;
 #if PPSSPP_PLATFORM(ANDROID)
 	if (System_GetPropertyInt(SYSPROP_SYSTEMVERSION) >= 30) {
-		// In Android 11 or later, Vulkan is as stable as OpenGL, so let's not even bother.
-		// Have also seen unexplained issues with random fallbacks to OpenGL for no good reason,
-		// especially when debugging.
-		return;
+		// In Android 11 or later, Vulkan is as stable as OpenGL, so the only thing to check for is a custom
+		// driver that crashes. Have also seen unexplained issues with random fallbacks to OpenGL for no good
+		// reason, especially when debugging.
+		if (g_Config.iGPUBackend != (int)GPUBackend::VULKAN || g_Config.sCustomDriver.empty()) {
+			return;
+		}
+		customDriverOnly = true;
 	}
 #endif
 
@@ -535,8 +584,26 @@ static void CheckFailedGPUBackends() {
 		ERROR_LOG(Log::Loader, "Failed graphics backends: %s", g_Config.sFailedGPUBackends.c_str());
 	}
 
+#if PPSSPP_PLATFORM(ANDROID)
+	// A crash in Vulkan with a custom driver gets another try with the system's driver before leaving Vulkan.
+	std::vector<std::string> failed;
+	SplitString(g_Config.sFailedGPUBackends, ',', failed);
+	if (g_Config.iGPUBackend == (int)GPUBackend::VULKAN && ContainsNoCase(failed, "VULKAN") && VulkanDisableCustomDriver()) {
+		RemoveNoCase(failed, "VULKAN");
+		g_Config.sFailedGPUBackends.clear();
+		for (const std::string &backend : failed) {
+			if (!g_Config.sFailedGPUBackends.empty()) {
+				g_Config.sFailedGPUBackends += ",";
+			}
+			g_Config.sFailedGPUBackends += backend;
+		}
+	}
+#endif
+
 	// Okay, let's not try a backend in the failed list.
-	g_Config.iGPUBackend = g_Config.NextValidBackend();
+	if (!customDriverOnly) {
+		g_Config.iGPUBackend = g_Config.NextValidBackend();
+	}
 	if (lastBackend != g_Config.iGPUBackend) {
 		// This is the expected path.
 		std::string param = GPUBackendToString((GPUBackend)lastBackend) + " -> " + GPUBackendToString((GPUBackend)g_Config.iGPUBackend);
@@ -768,8 +835,11 @@ void NativeInit(int argc, const char *argv[], const CommandLineOptions &cmdLineO
 	}
 
 	boot_filename.clear();
+	// No XMB to boot (like from an Android XMB shortcut before installing a firmware), so show where to get one.
+	bool noVSHToBoot = false;
 	if (boot_filename.empty() && cmdLineOptions.bootVSH.value_or(false)) {
-		boot_filename = g_Config.nandRootDirectory / "flash0/vsh/module/vshmain.prx";
+		boot_filename = GetVSHBootPath();
+		noVSHToBoot = boot_filename.empty();
 		skipLogo = true;
 	}
 	boot_mountIso = cmdLineOptions.mountIso.has_value() ? Path(cmdLineOptions.mountIso.value()) : Path();
@@ -861,16 +931,23 @@ void NativeInit(int argc, const char *argv[], const CommandLineOptions &cmdLineO
 
 	g_BackgroundAudio.SFX().Init();
 
+	UI::SetDisabledActivationCallback(&ShowWhyViewDisabled);
+
 	if (!boot_filename.empty() && cmdLineOptions.stateToLoad.has_value()) {
 		SaveState::Load(Path(cmdLineOptions.stateToLoad.value()), -1, &ShowMessageAfterSaveStateAction);
 	}
 
-	if (g_Config.bAchievementsEnable) {
-		FILE *iconCacheFile = File::OpenCFile(GetSysDirectory(DIRECTORY_CACHE) / "icon.cache", "rb");
-		if (iconCacheFile) {
-			g_iconCache.LoadFromFile(iconCacheFile);
+	if (g_Config.bAchievementsEnable && !g_iconCacheLoad) {
+		const Path iconCachePath = GetSysDirectory(DIRECTORY_CACHE) / "icon.cache";
+		g_iconCacheLoad = Promise<bool>::Spawn(&g_threadManager, [iconCachePath]() {
+			FILE *iconCacheFile = File::OpenCFile(iconCachePath, "rb");
+			if (!iconCacheFile) {
+				return false;
+			}
+			const bool success = g_iconCache.LoadFromFile(iconCacheFile);
 			fclose(iconCacheFile);
-		}
+			return success;
+		}, TaskType::IO_BLOCKING);
 	}
 
 	g_DownloadManager.SetCacheDir(GetSysDirectory(DIRECTORY_APP_CACHE));
@@ -896,6 +973,9 @@ void NativeInit(int argc, const char *argv[], const CommandLineOptions &cmdLineO
 		if (equals(cmdLineOptions.startScreen.value(), "touchscreentest")) {
 			g_screenManager->switchScreen(new MainScreen());
 			g_screenManager->push(new TouchTestScreen(Path()));
+		} else if (equals(cmdLineOptions.startScreen.value(), "colortest")) {
+			g_screenManager->switchScreen(new MainScreen());
+			g_screenManager->push(new ColorTestScreen());
 		} else if (equals(cmdLineOptions.startScreen.value(), "gamesettings")) {
 			g_screenManager->switchScreen(new LogoScreen(AfterLogoScreen::TO_GAME_SETTINGS));
 		} else if (equals(cmdLineOptions.startScreen.value(), "developertools")) {
@@ -906,13 +986,47 @@ void NativeInit(int argc, const char *argv[], const CommandLineOptions &cmdLineO
 		} else if (equals(cmdLineOptions.startScreen.value(), "firmware")) {
 			g_screenManager->switchScreen(new MainScreen());
 			g_screenManager->push(new FirmwareScreen(Path()));
+		} else if (equals(cmdLineOptions.startScreen.value(), "memsticksetup")) {
+			g_screenManager->switchScreen(new MainScreen());
+			g_screenManager->push(new MemStickScreen(true));
+		} else if (equals(cmdLineOptions.startScreen.value(), "memstick")) {
+			// As opened from the settings, to move an existing memory stick.
+			g_screenManager->switchScreen(new MainScreen());
+			g_screenManager->push(new MemStickScreen(false));
+		} else if (equals(cmdLineOptions.startScreen.value(), "storagetest")) {
+			g_screenManager->switchScreen(new MainScreen());
+			g_screenManager->push(new StorageTestScreen());
+		} else if (equals(cmdLineOptions.startScreen.value(), "credits")) {
+			g_screenManager->switchScreen(new MainScreen());
+			g_screenManager->push(new CreditsScreen());
+		} else if (equals(cmdLineOptions.startScreen.value(), "driver")) {
+			g_screenManager->switchScreen(new MainScreen());
+			g_screenManager->push(new DriverManagerScreen(Path()));
+		} else if (equals(cmdLineOptions.startScreen.value(), "visualmapping")) {
+			g_screenManager->switchScreen(new MainScreen());
+			g_screenManager->push(new VisualMappingScreen(Path()));
 		} else {
 			WARN_LOG(Log::System, "Unknown start screen '%s'", cmdLineOptions.startScreen.value().c_str());
 			g_screenManager->switchScreen(new LogoScreen(AfterLogoScreen::DEFAULT));
 		}
+	} else if (noVSHToBoot && boot_filename.empty()) {
+		INFO_LOG(Log::System, "--vsh: No bootable XMB installed, opening the firmware screen");
+		g_screenManager->switchScreen(new MainScreen());
+		g_screenManager->push(new FirmwareScreen(Path()));
+	} else if (skipLogo && IsInstallableArchive(boot_filename)) {
+		// Not something to boot. Open its install screen over the main screen, like the game browser does.
+		INFO_LOG(Log::System, "Opening install screen for '%s'", boot_filename.c_str());
+		const Path archive = boot_filename;
+		boot_filename.clear();
+		g_screenManager->switchScreen(new MainScreen());
+		if (archive.GetFileExtension() == ".pkg") {
+			g_screenManager->push(new InstallPkgScreen(archive));
+		} else {
+			g_screenManager->push(new InstallZipScreen(archive));
+		}
 	} else if (skipLogo && !boot_filename.empty()) {
 		INFO_LOG(Log::System, "Launching EmuScreen with boot filename '%s'", boot_filename.c_str());
-		g_screenManager->switchScreen(new EmuScreen(boot_filename, boot_mountIso));
+		g_screenManager->switchScreen(new EmuScreen(boot_filename, boot_mountIso, g_cmdLineOptions.UmdAutoboot()));
 	} else if (!skipLogo) {
 		g_screenManager->switchScreen(new LogoScreen(AfterLogoScreen::DEFAULT));
 	} else {
@@ -1426,6 +1540,13 @@ void NativeFrame(GraphicsContext *graphicsContext) {
 			runImDebugger(g_draw);
 		});
 		renderImDebugger(g_draw);
+		int cursorX, cursorY, cursorW, cursorH;
+		if (IsVREnabled() && GetVRMouseCursorRect(&cursorX, &cursorY, &cursorW, &cursorH)) {
+			UIContext *uiContext = g_screenManager->getUIContext();
+			uiContext->Begin();
+			uiContext->FillRect(UI::Drawable(0xFFFFFFFF), Bounds(cursorX * g_display.dpi_scale_x, cursorY * g_display.dpi_scale_y, cursorW * g_display.dpi_scale_x, cursorH * g_display.dpi_scale_y));
+			uiContext->Flush();
+		}
 		// Last, since the readback ends the backbuffer pass. Nothing can draw after it.
 		ScreenshotNotifyEndOfFrame(g_draw);
 		if (g_screenManager->getUIContext()->Text()) {
@@ -1525,6 +1646,12 @@ bool HandleGlobalMessage(UIMessage message, const std::string &value) {
 		return true;
 	}
 	else if (message == UIMessage::PERMISSION_GRANTED && value == "storage") {
+		// Android reports the permission at every startup too (sendInitialGrants). If the config loaded, we had
+		// access all along, and there's nothing to redo: reloading it and creating the directories again cost
+		// half a second of every startup with a memory stick on a content URI.
+		if (g_Config.LoadedFromFile()) {
+			return true;
+		}
 		CreateSysDirectories();
 		// We must have failed to load the config before, so load it now to avoid overwriting the old config
 		// with a freshly generated one.
@@ -1650,29 +1777,6 @@ bool NativeKey(const KeyInput &key) {
 	}
 #endif
 
-#ifdef _DEBUG
-	// Debug hack: Randomize the language with F9!
-	if ((key.keyCode == NKCODE_F9 && (key.flags & KeyInputFlags::DOWN))) {
-		// We're on the input thread, and this recreates the views.
-		System_RunOnMainThread([]() {
-			std::vector<File::FileInfo> tempLangs;
-			g_VFS.GetFileListing("lang", &tempLangs, "ini");
-			int x = rand() % tempLangs.size();
-
-			g_Config.DoNotSaveSetting(&g_Config.sLanguageIni);
-			std::string_view code, part2;
-			if (SplitStringOnce(tempLangs[x].name, &code, &part2, '.')) {
-				g_Config.sLanguageIni = code;
-				INFO_LOG(Log::System, "Switching to random language: %s", g_Config.sLanguageIni.c_str());
-				if (g_i18nrepo.LoadIni(g_Config.sLanguageIni)) {
-					g_screenManager->RecreateAllViews();
-					System_Notify(SystemNotification::UI);
-				}
-			}
-		});
-	}
-#endif
-
 	HLEPlugins::SetKey(key.keyCode, (key.flags & KeyInputFlags::DOWN) ? 1 : 0);
 
 	// Handle releases of mousewheel keys.
@@ -1711,6 +1815,11 @@ bool NativeKey(const KeyInput &key) {
 				}
 			}
 		}
+	}
+
+	// Outside the game, the mapper otherwise only gets key releases. Not while a key is being mapped.
+	if (!(inputMode & InputMode::AllKeys) && !imguiHasKeyboard && (key.flags & (KeyInputFlags::UP | KeyInputFlags::DOWN)) && IsFullscreenToggleKey(key)) {
+		passKeyThrough = true;
 	}
 
 	if (inputMode != InputMode::None) {
@@ -2000,6 +2109,13 @@ void NativeShutdown() {
 	SaveSync::Shutdown();
 	// A half-written image would be left behind otherwise.
 	GamePacker::Shutdown();
+
+	// Saving before the load is done would drop what it hasn't read yet.
+	if (g_iconCacheLoad) {
+		g_iconCacheLoad->BlockUntilReady();
+		delete g_iconCacheLoad;
+		g_iconCacheLoad = nullptr;
+	}
 
 	if (g_Config.bAchievementsEnable) {
 		FILE *iconCacheFile = File::OpenCFile(GetSysDirectory(DIRECTORY_CACHE) / "icon.cache", "wb");
