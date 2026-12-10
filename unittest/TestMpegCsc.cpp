@@ -29,9 +29,11 @@
 #include <vector>
 
 #include "Common/CommonTypes.h"
+#include "Common/MemoryUtil.h"
 #include "Common/TimeUtil.h"
 #include "Core/HLE/sceMpegbase.h"
 #include "Core/HLE/sceVideocodec.h"
+#include "GPU/Common/TextureDecoder.h"
 #include "GPU/ge_constants.h"
 
 #include "unittest/UnitTest.h"
@@ -155,6 +157,46 @@ static bool CompareAgainstReference(const TestFrame &frame, int pixelMode,
 	return true;
 }
 
+// Checks MpegCscRangeSwizzled: pixels inside [0, rangeWidth) x [0, rangeHeight) must match the
+// reference, and pre-existing pixels outside that rectangle (trailing stride columns and trailing
+// rows in a partial bottom 8-row tile) must be preserved bit for bit.
+static bool CompareSwizzledAgainstReference(const TestFrame &frame, int pixelMode,
+	int rangeX, int rangeY, int rangeWidth, int rangeHeight, int destStride) {
+	const int bpp = pixelMode == GE_CMODE_32BIT_ABGR8888 ? 4 : 2;
+	const int rowBytes = destStride * bpp;
+	const int destRows = (rangeHeight + 7) & ~7;
+	const size_t destSize = (size_t)destRows * rowBytes;
+
+	std::vector<u8> wantLinear(destSize);
+	for (size_t i = 0; i < destSize; i++) {
+		wantLinear[i] = (u8)((i * 13 + 0x5A) & 0xFF);
+	}
+
+	u8 *swizzled = (u8 *)AllocateAlignedMemory(destSize, 16);
+	DoSwizzleTex16((const u32 *)wantLinear.data(), swizzled, rowBytes / 16, destRows / 8, rowBytes);
+
+	ReferenceCscRange(wantLinear.data(), destStride, pixelMode, frame.luma.data(), frame.cb.data(),
+		frame.cr.data(), frame.width, rangeX, rangeY, rangeWidth, rangeHeight);
+
+	std::vector<u8> scratch;
+	MpegCscRangeSwizzled(swizzled, destStride, pixelMode, frame.luma.data(), frame.cb.data(),
+		frame.cr.data(), frame.width, rangeX, rangeY, rangeWidth, rangeHeight, scratch);
+
+	std::vector<u8> gotLinear(destSize, 0);
+	DoUnswizzleTex16(swizzled, (u32 *)gotLinear.data(), rowBytes / 16, destRows / 8, rowBytes);
+	FreeAlignedMemory(swizzled);
+
+	for (size_t i = 0; i < destSize; i++) {
+		if (gotLinear[i] != wantLinear[i]) {
+			printf("  MpegCscRangeSwizzled, %s %dx%d at %d,%d stride %d: byte %d is %02x, should be %02x\n",
+				PixelModeName(pixelMode), rangeWidth, rangeHeight, rangeX, rangeY, destStride,
+				(int)i, gotLinear[i], wantLinear[i]);
+			return false;
+		}
+	}
+	return true;
+}
+
 static double MeasureMegapixelsPerSecond(const TestFrame &frame, int pixelMode, std::vector<u8> &dest,
 	CscFunc fn = &MpegCscRange) {
 	const int destStride = frame.width > 512 ? 768 : 512;
@@ -266,6 +308,12 @@ bool TestMpegCsc() {
 		EXPECT_TRUE(CompareAgainstReference(frame, pixelMode, 5, 9, 1, 1, 16));
 		EXPECT_TRUE(CompareAgainstReference(frame, pixelMode, 0, 100, 480, 1, 512));
 		EXPECT_TRUE(CompareAgainstReference(frame, pixelMode, 100, 0, 1, 272, 16));
+
+		// Swizzled output (VRAM mirror on hardware backends): preserve trailing columns and rows.
+		EXPECT_TRUE(CompareSwizzledAgainstReference(frame, pixelMode, 0, 0, 480, 272, 512));
+		EXPECT_TRUE(CompareSwizzledAgainstReference(frame, pixelMode, 5, 3, 37, 13, 64));
+		EXPECT_TRUE(CompareSwizzledAgainstReference(frame, pixelMode, 0, 0, 64, 5, 64));
+		EXPECT_TRUE(CompareSwizzledAgainstReference(frame, pixelMode, 0, 0, 64, 16, 64));
 	}
 
 	// De-tiling, which runs once per frame ahead of the conversion.

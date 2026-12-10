@@ -609,6 +609,24 @@ static int MpegBaseCscFields(u32 bufferRGB, u32 bufferRGB2, bool topFieldOnly, i
 // 240 rows: the same buffer twice with +0x08 set, in vertical strips. It gets the bottom field by
 // passing the descriptor with the field buffers swapped (2/3 and 6/7 in the places of 0/1 and 4/5),
 // so the "even" field converted here is whichever one it put first.
+void MpegCscRangeSwizzled(u8 *dest, int destStride, int pixelMode,
+	const u8 *luma, const u8 *cb, const u8 *cr, int width,
+	int rangeX, int rangeY, int rangeWidth, int rangeHeight, std::vector<u8> &scratch) {
+	const int bpp = pixelMode == GE_CMODE_32BIT_ABGR8888 ? 4 : 2;
+	const int rowBytes = destStride * bpp;
+	const int destRows = (rangeHeight + 7) & ~7;
+	const size_t destSize = (size_t)destRows * rowBytes;
+	scratch.resize(destSize);
+	// Preserve existing pixels outside [0, rangeWidth) x [0, rangeHeight): trailing columns when
+	// rangeWidth < destStride, and trailing rows in the partial bottom 8-row tile.
+	if (rangeWidth < destStride || rangeHeight < destRows) {
+		DoUnswizzleTex16(dest, (u32 *)scratch.data(), rowBytes / 16, destRows / 8, rowBytes);
+	}
+	MpegCscRange(scratch.data(), destStride, pixelMode, luma, cb, cr, width,
+		rangeX, rangeY, rangeWidth, rangeHeight);
+	DoSwizzleTex16((const u32 *)scratch.data(), dest, rowBytes / 16, destRows / 8, rowBytes);
+}
+
 static int MpegBaseCscRange(u32 bufferRGB, u32 bufferRGB2, u32 cscAddr, int bufferWidth,
 	int rangeX, int rangeY, int rangeWidth, int rangeHeight) {
 	auto csc = PSPPointer<SceMp4AvcCscStruct>::Create(cscAddr);
@@ -680,11 +698,8 @@ static int MpegBaseCscRange(u32 bufferRGB, u32 bufferRGB2, u32 cscAddr, int buff
 	}
 
 	if (swizzle) {
-		// Zeroed, since the padding past the range and the rest of the last tile get copied too.
-		g_swizzleScratch.assign(destSize, 0);
-		MpegCscRange(g_swizzleScratch.data(), bufferWidth, g_mpegBasePixelMode, luma, cb, cr, width,
-			rangeX, rangeY, rangeWidth, rangeHeight);
-		DoSwizzleTex16((const u32 *)g_swizzleScratch.data(), dest, rowBytes / 16, destRows / 8, rowBytes);
+		MpegCscRangeSwizzled(dest, bufferWidth, g_mpegBasePixelMode, luma, cb, cr, width,
+			rangeX, rangeY, rangeWidth, rangeHeight, g_swizzleScratch);
 	} else if (depthLayout) {
 		g_swizzleScratch.resize(destSize);
 		MpegCscRange(g_swizzleScratch.data(), bufferWidth, g_mpegBasePixelMode, luma, cb, cr, width,
