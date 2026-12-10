@@ -533,6 +533,11 @@ public:
 		return queueRunner_.HasBackbuffers();
 	}
 
+	// Turns off WANTS_SAMPLE_SHADING for every pipeline (Bugs::ADRENO_SAMPLE_SHADING_BROKEN).
+	void SetSampleShadingBroken(bool broken) {
+		sampleShadingBroken_ = broken;
+	}
+
 	void SetInflightFrames(int f) {
 		newInflightFrames_ = f < 1 || f > VulkanContext::MAX_INFLIGHT_FRAMES ? VulkanContext::MAX_INFLIGHT_FRAMES : f;
 	}
@@ -570,6 +575,7 @@ public:
 
 private:
 	void EndCurRenderStep();
+	bool MergeDepthStencilClear(int clearMask, float clearZ, int clearStencil);
 
 	void RenderThreadFunc();
 	void CompileThreadFunc();
@@ -596,7 +602,6 @@ private:
 
 	FrameData frameData_[VulkanContext::MAX_INFLIGHT_FRAMES];
 	int newInflightFrames_ = -1;
-	int inflightFramesAtStart_ = 0;
 
 	int outOfDateFrames_ = 0;
 
@@ -611,6 +616,7 @@ private:
 	int curHeight_ = -1;
 
 	bool insideFrame_ = false;
+	bool sampleShadingBroken_ = false;
 	// probably doesn't need to be atomic.
 	std::atomic<bool> runCompileThread_{};
 
