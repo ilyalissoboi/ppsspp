@@ -391,6 +391,12 @@ public:
 	}
 
 	void DebugAnnotate(const char *annotation) override;
+	void CureBug(uint32_t bug) override {
+		DrawContext::CureBug(bug);
+		if (bug == Bugs::ADRENO_SAMPLE_SHADING_BROKEN) {
+			renderManager_.SetSampleShadingBroken(bugs_.Has(Bugs::ADRENO_SAMPLE_SHADING_BROKEN));
+		}
+	}
 	void Wait() override {
 		vkDeviceWaitIdle(vulkan_->GetDevice());
 	}
