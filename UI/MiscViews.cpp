@@ -47,7 +47,7 @@ CopyableText::CopyableText(ImageID imageID, std::string_view text, UI::LinearLay
 	});
 }
 
-TopBar::TopBar(const UIContext &ctx, TopBarFlags flags, std::string_view title, UI::LayoutParams *layoutParams) : UI::LinearLayout(ORIENT_HORIZONTAL, layoutParams) {
+TopBar::TopBar(const UIContext &ctx, TopBarFlags flags, std::string_view title, ImageID titleIcon, UI::LayoutParams *layoutParams) : UI::LinearLayout(ORIENT_HORIZONTAL, layoutParams) {
 	using namespace UI;
 	SetSpacing(10.0f);
 	if (!layoutParams) {
@@ -64,6 +64,10 @@ TopBar::TopBar(const UIContext &ctx, TopBarFlags flags, std::string_view title, 
 		backButton_->SetRoundCorners();
 	}
 
+	if (titleIcon.isValid()) {
+		Add(new ImageView(titleIcon, "", new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity::G_VCENTER)));
+	}
+
 	if (!title.empty()) {
 		TextView *titleView = Add(new TextView(title, ALIGN_VCENTER | FLAG_ELLIPSIZE_TEXT, false, new LinearLayoutParams(1.0f, Gravity::G_VCENTER)));
 		titleView->SetTextColor(ctx.GetTheme().itemStyle.fgColor);
@@ -71,8 +75,9 @@ TopBar::TopBar(const UIContext &ctx, TopBarFlags flags, std::string_view title, 
 		if (flags & TopBarFlags::DropShadowTitle) {
 			titleView->SetShadow(true);
 		}
-		// If using HCENTER, to balance the centering, add a spacer on the right.
-		// Add(new Spacer(50.0f));
+	} else if (flags & TopBarFlags::ContextMenuButton) {
+		// Need a spacer to correctly position the context menu button.
+		Add(new Spacer(0.0f, new LinearLayoutParams(1.0f)));
 	}
 
 	if (flags & TopBarFlags::ContextMenuButton) {

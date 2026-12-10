@@ -111,6 +111,10 @@ void SetNetworkAvailable(bool available);
 // Unlocks and leaderboard entries in the offline queue, waiting to be submitted.
 int GetDeferredSubmissionCount();
 
+// Goes up whenever rc_client's game data (achievements, leaderboards) is freed or replaced. UI that keeps
+// pointers into that data must drop them when this changes.
+int GameDataGeneration();
+
 Statistics GetStatistics();
 
 std::string GetGameAchievementSummary(uint32_t subsetId);

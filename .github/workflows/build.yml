@@ -402,16 +402,15 @@ jobs:
 
     - name: Install Linux dependencies
       if: runner.os == 'Linux' && matrix.extra != 'android' && !matrix.triple
+      # A stalled mirror otherwise holds the job until the 6 hour job timeout.
+      timeout-minutes: 12
       run: |
         sudo apt-get update -y -qq
-        sudo apt-get install libsdl3-dev libgl1-mesa-dev libglu1-mesa-dev libsdl3-ttf-dev libfontconfig1-dev libfribidi-dev libcurl4-openssl-dev
-
-    - name: Install macOS SDL3 dependencies
-      if: runner.os == 'macOS' && matrix.id == 'macos'
-      run: brew install sdl3 sdl3_ttf
+        sudo apt-get install -y libsdl3-dev libgl1-mesa-dev libglu1-mesa-dev libsdl3-ttf-dev libfontconfig1-dev libfribidi-dev libcurl4-openssl-dev
 
     - name: Install cross-compilation dependencies
       if: matrix.triple
+      timeout-minutes: 12
       run: |
         sudo apt-get update -y -qq
         sudo apt-get install -y gcc-14-${{ matrix.triple }} g++-14-${{ matrix.triple }} binutils-${{ matrix.triple }} libgl-dev libglu1-mesa-dev qemu-user
@@ -572,6 +571,15 @@ jobs:
       working-directory: ppsspp
       run: mv PPSSPPSDL.zip PPSSPPSDL-macOS-${GITHUB_REF_NAME}.zip
 
+    # The release's description. A point release (v2.0.1) links the news post of its series
+    # (release-2.0), which gets updated for the point releases.
+    - name: Write release description
+      if: github.ref_type == 'tag' && (matrix.id == 'macos' || matrix.id == 'ios')
+      run: |
+        SERIES=$(echo "${GITHUB_REF_NAME#v}" | cut -d. -f1,2)
+        echo "PPSSPP is a cross-platform PSP emulator. See the [release announcement](https://www.ppsspp.org/news/release-${SERIES}/) for what's new, and the [downloads page](https://www.ppsspp.org/download/) for all platforms." > release-body.md
+        cat release-body.md
+
     - name: Upload macOS & iOS release
       uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
       if: github.ref_type == 'tag' && (matrix.id == 'macos' || matrix.id == 'ios')
@@ -580,12 +588,7 @@ jobs:
           ppsspp/*.zip
           ppsspp/*.ipa
           ppsspp/*.deb
-        body: >
-          PPSSPP is a cross-platform PSP emulator.
-          Visit PPSSPP [official website](https://ppsspp.org)
-          for a [full changelog](https://ppsspp.org/index.html#news)
-          as well as the [downloads section](https://ppsspp.org/downloads.html)
-          for other platforms.
+        body_path: release-body.md
 
     # The test entries run the tests right here. A job of their own could only wait for the whole
     # build matrix, which held them back until the slowest unrelated build was done. These come
@@ -641,7 +644,8 @@ jobs:
 
   test-headless-alpine:
     runs-on: ubuntu-latest
-    container: 
+    container:
+      # Not pinned on purpose: the same base as the Dockerfile, whose published image should get Alpine's security updates.
       image: alpine:latest
       options: --shm-size=8g
     steps:
@@ -683,7 +687,7 @@ jobs:
   build_libretro_switch:
     runs-on: ubuntu-latest
     container:
-      image: devkitpro/devkita64
+      image: devkitpro/devkita64:20260219@sha256:1fc388c3a0d34bd2045a6dadcb1020e069d5f876a187fd705de14b4440c00282
     steps:
     - uses: actions/checkout@v7
       with:
@@ -709,3 +713,94 @@ jobs:
       with:
         name: ppsspp-libretro-switch
         path: libretro/ppsspp_libretro_libnx.a
+
+  build_libretro_switch2:
+    runs-on: ubuntu-latest
+    container:
+      # Pinned: the image is only published as :latest, and its updates have
+      # changed libounce's headers under us (kaihen.h, 2026-12-07). Move the
+      # digest on purpose, after a build against the new one.
+      image: reallibretroretroarch/libretro-build-libounce-devkitpro@sha256:0131c16539183ee34ad6912f3344fd2376673f99a402cf589729527b6431f65d
+      options: --user root
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: recursive
+
+    - name: Fix git detected dubious ownership in repository
+      run: |
+        chown -R $(id -u):$(id -g) $PWD
+
+    - name: Build
+      shell: bash
+      run: |
+        export OUNCE_SHARED=1
+        source $DEVKITPRO/switch2vars.sh
+        cd libretro
+        make platform=libounce -j$(nproc)
+
+    - name: Package build
+      if: success()
+      uses: actions/upload-artifact@v7
+      with:
+        name: ppsspp-libretro-switch2
+        path: libretro/ppsspp_libretro_libounce.nro
+
+  build_switch_standalone:
+    runs-on: ubuntu-latest
+    container:
+      # Keep in step with build_libretro_switch. SWITCH_SDL_SHA alone keys the SDL3 cache, so moving
+      # this pin to a new toolchain also needs a cache key bump.
+      image: devkitpro/devkita64:20260219@sha256:1fc388c3a0d34bd2045a6dadcb1020e069d5f876a187fd705de14b4440c00282
+    env:
+      # p-sam's SDL3 Switch port (branch switch-sdl-3.4.12-audout). See docs/switch.md.
+      SWITCH_SDL_REPO: https://github.com/p-sam/SDL
+      SWITCH_SDL_SHA: 656b5a746340a038803db61eb07d3ea40fba049f
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: recursive
+
+    - name: Fix git detected dubious ownership in repository
+      run: |
+        chown -R $(id -u):$(id -g) $PWD
+        git config --global --add safe.directory $PWD
+
+    - name: Cache SDL3
+      id: cache-sdl
+      uses: actions/cache@v6.1.0
+      with:
+        path: switch-sdl-prefix
+        key: switch-sdl3-${{ env.SWITCH_SDL_SHA }}
+
+    - name: Build SDL3
+      if: steps.cache-sdl.outputs.cache-hit != 'true'
+      run: |
+        git init switch-sdl
+        cd switch-sdl
+        git fetch --depth 1 $SWITCH_SDL_REPO $SWITCH_SDL_SHA
+        git checkout FETCH_HEAD
+        cmake -B build -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/Switch.cmake \
+          -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$GITHUB_WORKSPACE/switch-sdl-prefix \
+          -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
+        cmake --build build -j$(nproc)
+        cmake --install build
+
+    - name: Setup ccache
+      uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2.26
+      with:
+        key: switch-standalone
+
+    - name: Build
+      run: |
+        cmake -B build-switch -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/Switch.cmake \
+          -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=$GITHUB_WORKSPACE/switch-sdl-prefix -DUSE_LIBNX=ON \
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+        cmake --build build-switch -j$(nproc) --target PPSSPPSDL_nro
+
+    - name: Package build
+      if: success()
+      uses: actions/upload-artifact@v7
+      with:
+        name: ppsspp-switch
+        path: build-switch/PPSSPPSDL.nro

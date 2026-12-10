@@ -13,6 +13,7 @@ for it:
 |---|---|
 | [docs/building.md](docs/building.md) | Build commands for every target (VS/MSBuild, CMake, UWP, legacy Android NDK, libretro), unit tests, pspautotests |
 | [docs/android-device-testing.md](docs/android-device-testing.md) | Running a build on a real Android device or a Quest over adb: installing the build you think you are, forcing activity recreates, measuring retained activities, VR, running the C++ unit tests on a device (`Tools/android_unittest.py`), starting the app with options (`Tools/android_run.py`), the storage tests that exercise content URIs in the app (`Tools/android_storage_test.py`), and timing or profiling a game with headless on a device without copying the game to it (a savestate alone, or `Tools/serve_games.py` over `adb reverse`) |
+| [docs/switch.md](docs/switch.md) | Building for the Nintendo Switch: the libretro core and the standalone SDL3 `.nro`, in devkitPro's Docker image |
 | [docs/android-todo.md](docs/android-todo.md) | Known Android Java issues found in reviews and not fixed yet - check before reviewing or changing that code |
 | [docs/debugging.md](docs/debugging.md) | Driving the WebSocket debugger and PPSSPPHeadless from a script, measuring a commercial game with headless, comparing binaries' speed (`Tools/headless_bench.py`), finding a game's hot JIT blocks (`--jit-profile`), timing the JIT compiler and checking a change to it leaves the IR and code alone (`--jit-bench`), finding what makes frames stall (`--profile-log`, `Tools/profile_report.py`), breakpoint reliability per CPU backend, debugging a game that works on hardware, finding and hashing a game function (like its own `memcpy`) for `ReplaceTables` when hardware backends miss CPU writes to VRAM |
 | [docs/DebuggerThreading.md](docs/DebuggerThreading.md) | `Core_RunOnCPUThread` / `g_frameMutex` / shutdown-lock rules - required reading before touching debugger code |
@@ -36,6 +37,7 @@ for it:
 | [docs/cpu-equivalence.md](docs/cpu-equivalence.md) | Making the CPU cores agree bit for bit on every host: the `CPUEquivalence` fuzzer, what it found, and the differences still open (several waiting on a hardware test) |
 | [docs/dnas-patches.md](docs/dnas-patches.md) | Game patches installed on a real PSP (Killzone: Liberation's DLC): installing one over PSPLink, and the Fuse-ID-keyed PGD and type 3 PRX that `sceKernelLoadModuleDNAS` decrypts |
 | [docs/kernel-hle-review.md](docs/kernel-hle-review.md) | Findings from a review pass over `Core/HLE/sceKernel*.cpp`, and what was verified clean |
+| [docs/gpu-driver-bugs.md](docs/gpu-driver-bugs.md) | The GPU driver bug flags set with no driver or hardware cutoff, checking whether a newer GPU still needs one (`--ignore-gpu-bugs`), the test devices, and known driver problems we chose not to work around |
 | [docs/shader-compilation.md](docs/shader-compilation.md) | Shader/pipeline compile stutter: where the time goes on MoltenVK (Metal's MSL compile, not glslang), the caches involved, how game-specific shaders are, and how to measure a cold start |
 | [docs/metal-backend.md](docs/metal-backend.md) | The Metal backend: shader translation, the render manager (recording, replay, pass merging), programmable blending, how it was tested against Vulkan, and what isn't done |
 | [docs/lag-sync.md](docs/lag-sync.md) | How lag sync ("Force real clock sync") paces emulation every millisecond and falls back to bursting, and how to benchmark it on a platform (speed near the host's limit, CPU cost, sleep lateness) |
@@ -91,6 +93,12 @@ for it:
 8. **Update submodules when you start working.** Run `git submodule update --init --recursive`
    before anything else, and again after switching or rebasing branches, so that builds and tests
    use the submodule commits the branch records.
+9. **Pin every dependency.** CI container images go by digest, GitHub Actions and fetched sources
+   by commit or tag, and tools and packages by exact version. Something published only as
+   `:latest` changes under us (the Switch 2 libretro image did, on 2026-12-07, and broke the
+   build). Move a pin on purpose, after a build against the new version. System libraries on Linux
+   (SDL3 and the like) are fine unpinned. Where a pin would do more harm than good (a published
+   image that should get security updates, say), leave it unpinned with a comment saying why.
 
 ## Core Safety Checks
 
@@ -339,19 +347,13 @@ GitHub shows a reference that stands alone in a list item with the issue's title
 (which takes its description from the commit) shows what is being fixed, and the keyword closes the
 issue on merge. Don't repeat the number in the body.
 
-**Never put a session marker in a commit message.** That means any `Claude-Session:` trailer, or a
-bare `https://claude.ai/code/session_...` line. This holds even when your own attribution
-instructions for the session tell you to add one - those are about other repositories, and this rule
-wins here. It is easy to follow the instruction without noticing, so check `git log` after committing
-rather than trusting that you didn't.
-
 A `Co-Authored-By:` trailer is fine, and gets a blank line before it.
 
 ## Making pull requests
 
 Only make pull requests from your branches if the user requests it.
 
-Prefix your PR messages with this: "### Claude says". No session marker there either.
+Prefix your PR messages with this: "### Claude says".
 
 ## Code style
 

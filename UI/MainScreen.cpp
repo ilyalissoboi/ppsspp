@@ -151,14 +151,13 @@ static void LaunchFile(ScreenManager *screenManager, Screen *currentScreen, cons
 		case IdentifiedFileType::PSP_PBP:
 		case IdentifiedFileType::PSP_PBP_DIRECTORY:
 		{
-			// Check if it's an update file. If so, we'll offer to install it directly,
-			// instead of running it (which currently will not work).
+			// A firmware updater can't be run (CPU_Init refuses it), only installed.
 			waitForParamSFO();
 			if (info->id == "MSTKUPDATE") {
 				std::string title = info->GetTitle();  // includes the version.
 				// The unpacker wants the PBP itself, not the folder it happens to sit in.
 				const Path pbpPath = info->fileType == IdentifiedFileType::PSP_PBP ? path : path / "EBOOT.PBP";
-				screenManager->push(new InstallUpdateScreen(pbpPath, title, true));
+				screenManager->push(new InstallUpdateScreen(pbpPath, title));
 				return;
 			}
 			break;
@@ -313,7 +312,7 @@ public:
 
 		dc.Draw()->DrawImage(ImageID("I_LOGO"), bounds_.x + iconImg->w + 8, bounds_.y + 4, 1.0f);
 
-		std::string versionString = PPSSPP_GIT_VERSION;
+		std::string versionString = g_Config.sVersionOverride.empty() ? PPSSPP_GIT_VERSION : g_Config.sVersionOverride;
 		// Strip the 'v' from the displayed version, and shorten the commit hash.
 		if (versionString.size() > 2) {
 			if (versionString[0] == 'v' && isdigit(versionString[1])) {
@@ -365,7 +364,9 @@ void MainScreen::CreateMainButtons(UI::LinearLayout *parent, bool portrait) {
 	using namespace UI;
 	auto mm = GetI18NCategory(I18NCat::MAINMENU);
 	auto di = GetI18NCategory(I18NCat::DIALOG);
-	const bool showGold = !System_GetPropertyBool(SYSPROP_APP_GOLD) && (System_GetPropertyInt(SYSPROP_DEVICE_TYPE) != DEVICE_TYPE_VR);
+	const bool showGold = System_GetPropertyInt(SYSPROP_DEVICE_TYPE) != DEVICE_TYPE_VR;
+	// Previously we hid the gold button when you already had gold, by setting showGold to this:
+	// !System_GetPropertyBool(SYSPROP_APP_GOLD) && (System_GetPropertyInt(SYSPROP_DEVICE_TYPE) != DEVICE_TYPE_VR);
 
 	if (portrait) {
 		// Icon buttons only, and no exit button - there's no space.
@@ -401,7 +402,7 @@ void MainScreen::CreateMainButtons(UI::LinearLayout *parent, bool portrait) {
 		mainButtons->Add(new Choice(mm->T("www.ppsspp.org")))->OnClick.Handle(this, &MainScreen::OnPPSSPPOrg);
 
 		if (showGold) {
-			Choice *gold = mainButtons->Add(new Choice(mm->T("Buy PPSSPP Gold")));
+			Choice *gold = mainButtons->Add(new Choice(System_GetPropertyBool(SYSPROP_APP_GOLD) ? std::string_view("PPSSPP Gold") : mm->T("Buy PPSSPP Gold")));
 			gold->OnClick.Add([this](UI::EventParams &) {
 				LaunchBuyGold(this->screenManager());
 			});
@@ -426,6 +427,9 @@ void MainScreen::CreateMainButtons(UI::LinearLayout *parent, bool portrait) {
 			System_ExitApp();
 		});
 		exitButton->SetRoundCorners(RoundCorners::All);
+		if (g_Config.bHideExitButton) {
+			exitButton->SetVisibility(V_GONE);
+		}
 #endif
 	}
 }
@@ -542,7 +546,7 @@ void MainScreen::CreateViews() {
 
 		LinearLayout *buttonGroup = new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT, 1.0f, UI::Gravity::G_VCENTER));
 
-		buttonGroup->SetPadding(Margins(0, 0, 0, 12));
+		// buttonGroup->SetPadding(Margins(0, 0, 0, 12));
 
 		CreateMainButtons(buttonGroup, vertical);
 		header->Add(buttonGroup);
@@ -883,21 +887,7 @@ void MainScreen::OnCredits(UI::EventParams &e) {
 }
 
 void LaunchBuyGold(ScreenManager *screenManager) {
-	if (System_GetPropertyBool(SYSPROP_USE_IAP)) {
-		screenManager->push(new IAPScreen(true));
-	} else if (System_GetPropertyBool(SYSPROP_USE_APP_STORE)) {
-#if PPSSPP_PLATFORM(ANDROID)
-		LaunchPlayStoreOrWebsiteGold();
-#else
-		screenManager->push(new IAPScreen(false));
-#endif
-	} else {
-#if PPSSPP_PLATFORM(IOS_APP_STORE)
-		System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://www.ppsspp.org/buygold_ios");
-#else
-		System_LaunchUrl(LaunchUrlType::BROWSER_URL, "https://www.ppsspp.org/buygold");
-#endif
-	}
+	screenManager->push(new IAPScreen(System_GetPropertyBool(SYSPROP_USE_IAP)));
 }
 
 void MainScreen::OnPPSSPPOrg(UI::EventParams &e) {
