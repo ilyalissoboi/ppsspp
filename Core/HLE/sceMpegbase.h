@@ -56,6 +56,12 @@ void MpegCscRange(u8 *dest, int destStride, int pixelMode,
 	const u8 *luma, const u8 *cb, const u8 *cr, int width,
 	int rangeX, int rangeY, int rangeWidth, int rangeHeight);
 
+// Same as MpegCscRange, writing to a swizzled destination (16-byte x 8-row tiles, height padded to
+// a multiple of 8). Existing pixels outside [0, rangeWidth) x [0, rangeHeight) are preserved.
+void MpegCscRangeSwizzled(u8 *dest, int destStride, int pixelMode,
+	const u8 *luma, const u8 *cb, const u8 *cr, int width,
+	int rangeX, int rangeY, int rangeWidth, int rangeHeight, std::vector<u8> &scratch);
+
 // The scalar implementation, exposed so TestMpegCsc can check MpegCscRange's SIMD path against it
 // (they agree to the bit) and measure the difference.
 void MpegCscRangeScalar(u8 *dest, int destStride, int pixelMode,
