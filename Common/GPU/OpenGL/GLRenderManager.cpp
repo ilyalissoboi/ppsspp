@@ -288,6 +288,11 @@ void GLRenderManager::BlitFramebuffer(GLRFramebuffer *src, GLRect2D srcRect, GLR
 
 void GLRenderManager::RunNativeCallback(GLRFramebuffer *src, GLRFramebuffer *dst, GLRNativeCallbackFn fn, const char *tag) {
 	curRenderStep_ = nullptr;  // EndCurRenderStep equivalent in this manager (see Finish()).
+	// The callback runs foreign GL code (librashader) that binds its own textures without going through
+	// GLRenderManager, so any tracked texture bindings are stale across it.
+	for (auto &binding : textureBindings_) {
+		binding = {};
+	}
 	GLRStep *step = new GLRStep{ GLRStepType::NATIVE_CALLBACK };
 	step->callback.src = src;
 	step->callback.dst = dst;
